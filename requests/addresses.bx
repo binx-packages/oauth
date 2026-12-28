@@ -1,0 +1,106 @@
+/*
+  Which addresses may be used: https ones, and http ones of this computer.
+  And which page of the program's own site a visitor may be sent to.
+*/
+
+import json
+import oauth
+import url
+
+// Stops at an address that others on the way could read or change. `what`
+// says in the message what the address is for.
+fn check(address: String, what: String, settings: oauth.Settings) -> ! {
+  let u = url.parse(address) catch e {
+    return bad_setting("{what} isn't an address: {e.message}")
+  }
+  if u.user != "" or u.password != "" {
+    bad_setting("{what} has a user or a password in it: anybody who sees the address could read them")?
+  }
+  if u.fragment != "" {
+    bad_setting("{what} has a # part, which OAuth forbids")?
+  }
+  if u.scheme == "https" {
+    return
+  }
+  if u.scheme != "http" {
+    bad_setting("{what} starts with https://, and this is {shown(address)}")?
+  }
+  if not is_here(u.host) and not settings.allow_http {
+    bad_setting("{what}, {shown(address)}, isn't https://: whoever is on the way could read the codes and tokens")?
+  }
+}
+
+// Whether a host is this computer.
+fn is_here(host: String) -> Bool {
+  host == "localhost" or host == "127.0.0.1" or host == "::1"
+}
+
+/*
+  Checks an address that a provider's own description gave. A provider on
+  the internet that names an address on this computer would make the program
+  send requests to services that only it can reach.
+*/
+fn check_found(address: String, what: String, from: String, settings: oauth.Settings) -> ! {
+  check(address, what, settings)
+  if is_here(host_of(address)) and not is_here(host_of(from)) {
+    bad_setting("{what} is on this computer, and {shown(from)} isn't")?
+  }
+}
+
+fn host_of(address: String) -> String {
+  let u = url.parse(address) catch url.Url()
+  u.host
+}
+
+/*
+  The page to show after signing in, when it's a page of this site: a path
+  like /orders?page=2. "/" for anything else, so that a link to the sign-in
+  page can't end on somebody else's site.
+*/
+fn local_page(text: String, longest: Int) -> String {
+  if text.len() > longest or not text.starts_with("/") or text.starts_with("//") {
+    return "/"
+  }
+  for i in 0..text.len() {
+    // Browsers read \ as /, and leave out tabs and line breaks.
+    let b = text.byte(i)
+    if b <= 32 or b == 127 or b == 92 {
+      return "/"
+    }
+  }
+  text
+}
+
+// An address for a message: in quotes, short, and without what follows the
+// `?`, where secrets are.
+fn shown(address: String) -> String {
+  let bare = address.slice(0, address.find("?") ?? address.len())
+  quoted(bare)
+}
+
+// Text from outside for a message: in quotes, on one line, and not long.
+fn quoted(text: String) -> String {
+  if text.len() <= 200 {
+    return json.encode(text)
+  }
+  var end = 200
+  while end > 0 and text.byte(end) >= 128 and text.byte(end) < 192 {
+    end -= 1
+  }
+  "{json.encode(text.slice(0, end))} (cut)"
+}
+
+fn bad_setting(what: String) -> ! {
+  return Invalid("oauth: {what}", {"reason": "settings"})
+}
+
+// The failure of a sign-in that isn't right. `reason` is one word, for the
+// program; the message is for its log.
+fn refuse(reason: String, what: String) -> ! {
+  return Unauthorized("oauth: {what}", {"reason": reason})
+}
+
+// The failure of a provider that doesn't answer, or answers nonsense.
+fn no_answer(what: String) -> ! {
+  return Unavailable("oauth: {what}", {"reason": "provider"})
+}

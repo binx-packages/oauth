@@ -1,0 +1,160 @@
+/*
+  What must be remembered between the two requests of a sign-in, and how it
+  travels: encrypted in a cookie, or in the program's own storage.
+*/
+
+import base64
+import crypto
+import http
+import json
+import requests.{addresses}
+import oauth
+
+type Pending {
+  // Which client asked, and of whom.
+  client: String
+  made_at: Int
+  next: String
+  note: String
+
+  #[Sensitive]
+  state: String
+
+  #[Sensitive]
+  nonce: String
+
+  #[Sensitive]
+  verifier: String
+}
+
+// 32 random bytes as text: a state, a nonce, a verifier.
+fn random_text() -> String {
+  base64.url_encode(crypto.random_bytes(32))
+}
+
+// ================================================================ encrypting
+
+/*
+  The program's key made into one for this purpose only, so that the same
+  key can also protect something else.
+*/
+private fn key_from(secret: String, purpose: String) -> Bytes! {
+  if secret.len() < 32 {
+    addresses.bad_setting("the key has {secret.len()} characters: it needs 32 or more, made at random (oauth.new_key() makes one)")?
+  }
+  crypto.hmac_sha256(secret.to_bytes(), "binx oauth 1 {purpose}".to_bytes())
+}
+
+// `text` encrypted: nobody can read it or change it without the key.
+// `purpose` must be the same when it's opened.
+fn seal(text: String, keys: List[String], purpose: String) -> String! {
+  if keys.len() == 0 {
+    addresses.bad_setting("say what protects the cookie: .key(your_app_key), or keep sign-ins yourself with .keep_in(storage)")?
+  }
+  let nonce = crypto.random_bytes(12)
+  let sealed = crypto.aes256_gcm_seal(key_from(keys[0], purpose)?, nonce, text.to_bytes(), purpose.to_bytes())
+  base64.url_encode(nonce + sealed)
+}
+
+// The text again; none when it was changed, or sealed with other keys.
+fn open(text: String, keys: List[String], purpose: String) -> String?! {
+  let data = base64.url_decode(text) ?? "".to_bytes()
+  if data.len() < 28 {
+    return none
+  }
+  for k in keys {
+    match crypto.aes256_gcm_open(key_from(k, purpose)?, data.slice(0, 12), data.slice(12, data.len()), purpose.to_bytes()) {
+      some(plain) -> return plain.to_string()
+      none -> {}
+    }
+  }
+  none
+}
+
+// ================================================================ the cookie
+
+// Only sent over HTTPS, unless the program runs on this computer.
+private fn is_secure(c: oauth.Client) -> Bool {
+  c.redirect_uri.starts_with("https://") or c.provider.form_post
+}
+
+/*
+  `__Host-` makes browsers refuse the cookie from any other host, so that a
+  neighbour like blog.shop.example can't put its own in place.
+*/
+fn cookie_name(c: oauth.Client) -> String {
+  if c.settings.cookie_name != "" {
+    return c.settings.cookie_name
+  }
+  c.redirect_uri.starts_with("https://") ? "__Host-oauth_{c.provider.name}" : "oauth_{c.provider.name}"
+}
+
+private fn cookie(c: oauth.Client, value: String, seconds: Int) -> http.Cookie {
+  http.Cookie(
+    name: cookie_name(c),
+    value: value,
+    seconds: seconds,
+    secure: is_secure(c),
+    // A provider that answers with a form of its own site: `Lax` wouldn't
+    // send the cookie with it.
+    same_site: c.provider.form_post ? http.AnySite : http.Lax
+  )
+}
+
+fn with_cookie(c: oauth.Client, res: http.Response, value: String) -> http.Response {
+  res.set_cookie(cookie(c, value, c.settings.sign_in_seconds))
+}
+
+fn without_cookie(c: oauth.Client, res: http.Response) -> http.Response {
+  res.set_cookie(cookie(c, "", -1))
+}
+
+// ================================================================ keeping
+
+// Under a hash of the name in the cookie: who reads the storage can't make
+// the cookie from it.
+private fn storage_id(name: String) -> String {
+  "oauth:{crypto.sha256(name.to_bytes()).hex()}"
+}
+
+// Stops when nothing protects what travels with the visitor.
+fn check(c: oauth.Client) -> ! {
+  match c.storage {
+    some(_) -> {}
+    none -> {
+      let _ = seal("", c.keys, "sign-in")?
+    }
+  }
+}
+
+// Keeps a sign-in, and gives the text for the browser to bring back.
+fn save(c: oauth.Client, p: Pending) -> String! {
+  let text = json.encode_with_secrets(p)
+  match c.storage {
+    some(s) -> {
+      let name = random_text()
+      s.put(storage_id(name), text, c.settings.sign_in_seconds)
+      name
+    }
+    none -> {
+      let sealed = seal(text, c.keys, "sign-in")
+      if sealed.len() > c.settings.max_cookie {
+        addresses.bad_setting("the page to go to and the note don't fit in a cookie: shorten them, or keep sign-ins yourself with .keep_in(storage)")?
+      }
+      sealed
+    }
+  }
+}
+
+// The sign-in that `text` stands for. With a storage, only once.
+fn load(c: oauth.Client, text: String) -> Pending! {
+  let kept = match c.storage {
+    some(s) -> s.take(storage_id(text))?
+    none -> open(text, c.keys, "sign-in")?
+  }
+  let read: Pending? = json.decode(kept ?? "")
+  match read {
+    some(p) -> p
+    none -> Unauthorized("oauth: this browser has no sign-in waiting: it took too long, was used already, started in another browser, or cookies are off", {"reason": "no_sign_in"})
+  }
+}

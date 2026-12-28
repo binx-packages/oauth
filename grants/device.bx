@@ -1,0 +1,73 @@
+/*
+  Signing in on a device without a keyboard or a browser (RFC 8628): it
+  shows a short code, the person types it on their phone, and the device
+  asks until it's done.
+*/
+
+import grants.{tokens}
+import jsonvalue
+import requests.{addresses, calls, metadata}
+import oauth
+import time
+
+fn start(c: oauth.Client) -> oauth.Device! {
+  let known = metadata.find(c.box, c.settings)
+  let address = known.endpoints.device
+  if address == "" {
+    addresses.bad_setting("{c.provider.name} has no sign-in for devices")?
+  }
+  let answer = tokens.post_as(c, known, address, tokens.with_scope(c, [oauth.Field("client_id", c.id)]))
+  let body = answer.body
+  let d = oauth.Device(
+    code: calls.text_of(body, "user_code"),
+    // Google wrote `verification_url` before the standard was finished.
+    address: calls.text_of(body, "verification_uri") ?: calls.text_of(body, "verification_url"),
+    whole_address: calls.text_of(body, "verification_uri_complete"),
+    device_code: calls.text_of(body, "device_code"),
+    expires_at: oauth.now(c.settings) + seconds(body, "expires_in", 1800),
+    wait_seconds: seconds(body, "interval", 5)
+  )
+  if d.code == "" or d.device_code == "" or d.address == "" {
+    addresses.no_answer("{c.provider.name} gave no code for the device")?
+  }
+  d
+}
+
+private fn seconds(body: jsonvalue.Value, name: String, usual: Int) -> Int {
+  let n = (body.get(name) ?? jsonvalue.int(usual)).as_int() ?? usual
+  n < 1 or n > 86400 ? usual : n
+}
+
+// Asks once. The device as it is now: signed in, or how long to wait before
+// asking again.
+fn poll(c: oauth.Client, d: oauth.Device) -> oauth.Polled! {
+  let known = metadata.find(c.box, c.settings)
+  let fields = [oauth.Field("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), oauth.Field("device_code", d.device_code)]
+  let sent = tokens.send_as(c, known, known.endpoints.token, fields)
+  match calls.text_of(sent.answer.body, "error") {
+    "authorization_pending" -> return oauth.Polled(tokens: none, wait_seconds: d.wait_seconds)
+    // Five seconds more, from now on (3.5).
+    "slow_down" -> return oauth.Polled(tokens: none, wait_seconds: d.wait_seconds + 5)
+    _ -> {}
+  }
+  calls.check(sent.answer, c.provider.name, sent.secrets)
+  oauth.Polled(tokens: tokens.read(c, sent.answer)?, wait_seconds: 0)
+}
+
+// Asks until the person is done, or refuses, or the code is too old.
+fn wait(c: oauth.Client, device: oauth.Device) -> oauth.Tokens! {
+  var d = device
+  while oauth.now(c.settings) < d.expires_at {
+    time.sleep(d.wait_seconds * c.settings.device_wait_ms)
+    let now = poll(c, d) catch Unavailable {
+      // The network went away: ask less often (3.5).
+      oauth.Polled(tokens: none, wait_seconds: d.wait_seconds * 2)
+    }
+    match now.tokens {
+      some(t) -> return t
+      none -> {}
+    }
+    d.wait_seconds = now.wait_seconds
+  }
+  Unauthorized("oauth: nobody typed the code in time", {"reason": "refused", "error": "expired_token"})
+}

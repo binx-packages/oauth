@@ -1,0 +1,55 @@
+/*
+  Apple: https://developer.apple.com/documentation/signinwithapplerestapi
+*/
+
+import jsonvalue
+import jwt
+import oauth
+import providers.{openid}
+import url
+
+let ISSUER = "https://appleid.apple.com"
+
+fn provider(key: oauth.AppleKey) -> oauth.Provider {
+  oauth.Provider(
+    name: "apple",
+    issuer: ISSUER,
+    openid: true,
+    always_identity: true,
+    scopes: ["name", "email"],
+    auth: "post",
+    // Apple's pages don't speak of PKCE. The nonce does the same here.
+    pkce: false,
+    form_post: true,
+    make_secret: fn(c) => secret(key, c.id, oauth.now(c.settings)),
+    profile: profile_of
+  )
+}
+
+/*
+  Apple's secret is a token you sign. It may last six months, and this one
+  lasts five minutes: it's made for each request.
+*/
+fn secret(key: oauth.AppleKey, client_id: String, now: Int) -> String! {
+  jwt
+    .claims({"iat": now, "exp": now + 300})
+    .issuer(key.team)
+    .subject(client_id)
+    .audience(ISSUER)
+    .sign(jwt.es256(key.pem)?.named(key.key_id))
+}
+
+/*
+  Apple sends the name once, the first time, and beside the signed token:
+  the visitor could have written it. It's only a name to show.
+*/
+fn profile_of(v: oauth.Visit) -> oauth.User! {
+  var user = openid.user_from(v.claims, jsonvalue.empty_object())
+  let sent = jsonvalue.parse(url.value_in(v.answer, "user").text() ?? "") catch jsonvalue.empty_object()
+  let name = sent.get("name") ?? jsonvalue.empty_object()
+  let whole = "{openid.text(name, "firstName")} {openid.text(name, "lastName")}".trim()
+  if whole != "" {
+    user.name = whole
+  }
+  user
+}

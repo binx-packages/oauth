@@ -1,0 +1,81 @@
+/*
+  A pretend provider, for the tests of programs that use this package. It
+  works like http.fake: for the process that calls it, and every process it
+  starts afterwards.
+*/
+
+import http
+import json
+import requests.{addresses}
+import oauth
+import process
+import url
+
+type Answer {
+  person: oauth.User = oauth.User()
+
+  // "access_denied" and the others; "" when the person signs in.
+  error: String = ""
+
+  // What the provider adds to the address the visitor comes back to.
+  fn fields(self, state: String) -> List[oauth.Field] {
+    if self.error != "" {
+      return [oauth.Field("error", self.error), oauth.Field("state", state)]
+    }
+    [oauth.Field("code", "fake"), oauth.Field("state", state)]
+  }
+
+  fn user(self, error: String) -> oauth.User! {
+    if error != "" {
+      let reason = error == "access_denied" ? "denied" : "refused"
+      return Unauthorized("oauth: the fake answered {addresses.quoted(error)}", {"reason": reason, "error": error})
+    }
+    self.person
+  }
+}
+
+private fn name_of(provider: String) -> String {
+  "oauth.fake.{provider}"
+}
+
+fn set(provider: String, a: Answer) {
+  process.put(name_of(provider), json.encode_with_secrets(a))
+}
+
+fn stop(provider: String) {
+  process.remove(name_of(provider))
+}
+
+fn answer_for(provider: String) -> Answer? {
+  let found: Answer? = json.decode(process.get(name_of(provider)) ?? "")
+  found
+}
+
+// ================================================================ a browser for tests
+
+/*
+  Goes to `address` in the program's own routes, and to where it's sent
+  back, with the cookies it was given: a whole sign-in, without a network.
+*/
+fn visit(app: http.Routes, address: String) -> http.Response {
+  let first = app.answer(http.incoming("GET", address))
+  let to = first.header_of("Location") ?? ""
+  let u = url.parse(to) catch url.Url()
+  let is_back = u.query("code").sent() or u.query("error").sent()
+  if not first.redirect() or not is_back {
+    return first
+  }
+  let back = "{u.path}?{u.query_string}"
+  app.answer(http.incoming("GET", back).with_header("Cookie", cookies(first)))
+}
+
+// The cookies an answer sets, as a browser sends them back.
+fn cookies(res: http.Response) -> String {
+  var out: List[String] = []
+  for h in res.headers {
+    if h.name.lower() == "set-cookie" {
+      out.push(h.value.split(";").first() ?? "")
+    }
+  }
+  out.join("; ")
+}

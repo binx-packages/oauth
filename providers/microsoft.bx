@@ -1,0 +1,66 @@
+/*
+  Microsoft (Entra ID): https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc
+*/
+
+import jsonvalue
+import jwt
+import oauth
+import providers.{openid}
+
+// The tenant of personal accounts (Outlook, Xbox).
+let PERSONAL = "9188040d-6c67-4c5b-b112-36a304b66dad"
+
+fn provider(tenant: String) -> oauth.Provider {
+  var p = openid.provider("https://login.microsoftonline.com/{tenant}/v2.0")
+  p.name = "microsoft"
+  p.token_audience = true
+  p.profile = profile_of
+  p.issuer_check = fn(issuer, t) => is_from(tenant, issuer, t)
+  p
+}
+
+/*
+  One page serves every company, and its issuer has a hole where the
+  company's id goes: ".../\{tenantid}/v2.0". The token says which company in
+  `tid`, and its issuer must be that company's.
+*/
+fn is_from(tenant: String, issuer: String, t: jwt.Token) -> Bool {
+  let company = t.text("tid")
+  if not is_id(company) or t.issuer != issuer.replace("\{tenantid\}", company) {
+    return false
+  }
+  match tenant {
+    "organizations" -> company != PERSONAL
+    "consumers" -> company == PERSONAL
+    _ -> true
+  }
+}
+
+// "9188040d-6c67-4c5b-b112-36a304b66dad"
+private fn is_id(text: String) -> Bool {
+  if text.len() != 36 {
+    return false
+  }
+  for i in 0..36 {
+    let b = text.byte(i)
+    let dash = i == 8 or i == 13 or i == 18 or i == 23
+    let hex = (b >= 48 and b <= 57) or (b >= 97 and b <= 102)
+    if dash and b != 45 or not dash and not hex {
+      return false
+    }
+  }
+  true
+}
+
+/*
+  A company's administrator can write any address in `email`, somebody
+  else's too: that let attackers into other people's accounts ("nOAuth").
+  It counts only with `xms_edov`, the optional claim that says the company
+  owns the address's domain. Ask for it in the app's token configuration.
+*/
+fn profile_of(v: oauth.Visit) -> oauth.User! {
+  let read = openid.user_from(v.claims, jsonvalue.empty_object())
+  var user = read
+  user.email = openid.says_yes(v.claims, "xms_edov") ? read.claimed_email : ""
+  user
+}

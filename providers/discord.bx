@@ -1,0 +1,40 @@
+/*
+  Discord: https://docs.discord.com/developers/topics/oauth2
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider() -> oauth.Provider {
+  oauth.Provider(
+    name: "discord",
+    endpoints: oauth.Endpoints(
+      issuer: "https://discord.com",
+      authorization: "https://discord.com/oauth2/authorize",
+      token: "https://discord.com/api/oauth2/token",
+      revocation: "https://discord.com/api/oauth2/token/revoke",
+      userinfo: "https://discord.com/api/users/@me",
+      says_issuer: true
+    ),
+    scopes: ["identify", "email"],
+    auth: "basic",
+    profile: profile_of
+  )
+}
+
+fn profile_of(v: oauth.Visit) -> oauth.User! {
+  let me = v.get(v.endpoints.userinfo)
+  let id = openid.id_text(me, "id")
+  let email = openid.text(me, "email")
+  let picture = openid.text(me, "avatar")
+  let kind = picture.starts_with("a_") ? "gif" : "png"
+  oauth.User(
+    id: id,
+    name: openid.text(me, "global_name") ?: openid.text(me, "username"),
+    nickname: openid.text(me, "username"),
+    email: openid.says_yes(me, "verified") ? email : "",
+    claimed_email: email,
+    picture: picture == "" ? "" : "https://cdn.discordapp.com/avatars/{id}/{picture}.{kind}",
+    raw: me.encode()
+  )
+}

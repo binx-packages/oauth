@@ -1,0 +1,157 @@
+/*
+  A token that's always good: one process keeps it, and renews it when it's
+  about to end. However many processes ask at that moment, the provider is
+  asked once.
+*/
+
+import oauth
+import process
+import time
+
+enum Ask {
+  // `refused`: an access token that an API didn't take, "" for none.
+  Want(refused: String, reply: Channel[oauth.Tokens!])
+  // The provider gave new tokens, which aren't saved yet.
+  Got(tokens: oauth.Tokens)
+  Saved
+  Failed_with(problem: Error)
+  Stop
+}
+
+type Work {
+  renew: fn(oauth.Tokens) -> oauth.Tokens!
+  save: fn(oauth.Tokens) -> !
+}
+
+type Rules {
+  // How long before its end a token is renewed.
+  before_seconds: Int
+
+  // After a renewal that failed, the time to the next.
+  retry_seconds: Int
+}
+
+fn keep(first: oauth.Tokens, work: Work, rules: Rules, box: Channel[Ask]) {
+  var held = first
+  var renew_at = moment(first, rules)
+  var renewing = false
+
+  // The provider takes a refresh token once: new tokens that couldn't be
+  // saved are kept here, and saving is tried again, not renewing.
+  var unsaved = false
+  var retry_at = 0
+  var last: oauth.Tokens! = first
+  var waiting: List[Channel[oauth.Tokens!]] = []
+
+  for message in box {
+    let now = time.now_ms()
+    match message {
+      Want(refused, reply) -> {
+        if refused != "" and refused == held.access_token {
+          // The API knows better than the clock.
+          held.access_token = ""
+          held.expires_at = none
+          retry_at = 0
+        }
+        let good = not unsaved and held.access_token != "" and (renew_at == NEVER or now < renew_at)
+        if good {
+          reply.send(held)
+        } else if renewing {
+          waiting.push(reply)
+        } else if now < retry_at {
+          reply.send(unsaved ? last : fallback(held, last))
+        } else {
+          renewing = true
+          waiting.push(reply)
+          spawn watch(held, unsaved, work, box)
+        }
+      }
+      Got(tokens) -> {
+        held = tokens
+        unsaved = true
+      }
+      Saved -> {
+        renew_at = moment(held, rules)
+        renewing = false
+        unsaved = false
+        for w in waiting {
+          w.send(held)
+        }
+        waiting = []
+      }
+      Failed_with(e) -> {
+        renewing = false
+        last = e
+        retry_at = now + rules.retry_seconds * 1000
+        for w in waiting {
+          w.send(unsaved ? last : fallback(held, last))
+        }
+        waiting = []
+      }
+      Stop -> return
+    }
+  }
+}
+
+let NEVER = 0
+
+/*
+  When to renew, in milliseconds; NEVER when the token doesn't say when it ends.
+  A token that lives a minute isn't renewed all the time: at most the last
+  quarter of its life is given up.
+*/
+private fn moment(t: oauth.Tokens, rules: Rules) -> Int {
+  match t.expires_at {
+    some(end) -> {
+      let left = end * 1000 - time.now().ns / 1_000_000
+      if left <= 0 {
+        // Before any moment: the clock of a computer that just started, or
+        // of a test, can be at 0.
+        return -1
+      }
+      let quarter = left / 4
+      let early = rules.before_seconds * 1000
+      let at = time.now_ms() + left - (early < quarter ? early : quarter)
+      at < 1 ? 1 : at
+    }
+    none -> NEVER
+  }
+}
+
+// The renewal failed: the token kept, while it still has some life left.
+private fn fallback(held: oauth.Tokens, failure: oauth.Tokens!) -> oauth.Tokens! {
+  held.access_token != "" and not held.expired() ? held : failure
+}
+
+// Renews in a process of its own, and tells even when that one crashes.
+private fn watch(held: oauth.Tokens, unsaved: Bool, work: Work, box: Channel[Ask]) {
+  let p = spawn work_once(held, unsaved, work, box)
+  match p.wait() {
+    Finished -> {}
+    _ -> tell(Unavailable("oauth: renewing the token crashed", {"reason": "provider"}), box)
+  }
+}
+
+private fn work_once(held: oauth.Tokens, unsaved: Bool, work: Work, box: Channel[Ask]) {
+  tell(renew_and_save(held, unsaved, work, box), box)
+}
+
+private fn tell(done: !, box: Channel[Ask]) {
+  match done {
+    ok -> box.send(Saved)
+    err(e) -> box.send(Failed_with(e))
+  }
+}
+
+private fn renew_and_save(held: oauth.Tokens, unsaved: Bool, work: Work, box: Channel[Ask]) -> ! {
+  let new = unsaved ? held : work.renew(held)?
+  box.send(Got(new))
+  work.save(new)?
+}
+
+fn ask(box: Channel[Ask], refused: String, wait_ms: Int) -> oauth.Tokens! {
+  let reply: Channel[oauth.Tokens!] = channel()
+  box.send(Want(refused, reply))
+  let late: oauth.Tokens! = Unavailable("oauth: the token wasn't renewed in time", {"reason": "provider"})
+  reply.receive_within(wait_ms).value() ?? late
+}

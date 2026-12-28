@@ -1,0 +1,12 @@
+{
+  "name": "oauth",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "jsonvalue": "github.com/binx-packages/jsonvalue@0.1.0",
+    "jwks": "github.com/binx-packages/jwks@0.1.0",
+    "jwt": "github.com/binx-packages/jwt@0.1.0"
+  },
+  "permissions": {
+    "jwks": ["network"]
+  }
+}

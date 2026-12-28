@@ -1,0 +1,14 @@
+/*
+  Google: https://developers.google.com/identity/openid-connect/openid-connect
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider() -> oauth.Provider {
+  var p = openid.provider("https://accounts.google.com")
+  p.name = "google"
+  // Older tokens leave out the https://.
+  p.other_issuers = ["accounts.google.com"]
+  p
+}

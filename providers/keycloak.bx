@@ -1,0 +1,12 @@
+/*
+  Keycloak, a company's own server: https://www.keycloak.org/securing-apps/oidc-layers
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider(realm: String) -> oauth.Provider {
+  var p = openid.provider(realm.ends_with("/") ? realm.slice(0, realm.len() - 1) : realm)
+  p.name = "keycloak"
+  p
+}

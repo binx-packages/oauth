@@ -1,0 +1,49 @@
+/*
+  GitHub: https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps
+  It speaks OAuth and not OpenID Connect, so who it is comes from its API.
+*/
+
+import jsonvalue
+import oauth
+import providers.{openid}
+
+fn provider(site: String, api: String) -> oauth.Provider {
+  oauth.Provider(
+    name: "github",
+    endpoints: oauth.Endpoints(
+      authorization: "{site}/login/oauth/authorize",
+      token: "{site}/login/oauth/access_token",
+      device: "{site}/login/device/code",
+      userinfo: "{api}/user"
+    ),
+    scopes: ["read:user", "user:email"],
+    auth: "post",
+    profile: profile_of
+  )
+}
+
+fn profile_of(v: oauth.Visit) -> oauth.User! {
+  let me = v.get(v.endpoints.userinfo)
+  let nickname = openid.text(me, "login")
+  var user = oauth.User(
+    id: openid.id_text(me, "id"),
+    name: openid.text(me, "name") ?: nickname,
+    nickname: nickname,
+    claimed_email: openid.text(me, "email"),
+    picture: openid.picture_of(openid.text(me, "avatar_url")),
+    raw: me.encode()
+  )
+
+  // The profile's address is what the person wrote there. The list says
+  // which one is verified, and needs the scope user:email.
+  let list = v.get("{v.endpoints.userinfo}/emails") catch Unauthorized {
+    jsonvalue.empty_object()
+  }
+  for e in list.items() {
+    if openid.says_yes(e, "primary") {
+      user.claimed_email = openid.text(e, "email")
+      user.email = openid.says_yes(e, "verified") ? user.claimed_email : ""
+    }
+  }
+  user
+}

@@ -1,0 +1,252 @@
+/*
+  What a provider says of itself: its addresses and its keys. Fetched when
+  first needed, from its own page (OpenID Connect Discovery, RFC 8414), and
+  kept by one process for the whole program.
+*/
+
+import jsonvalue
+import jwks
+import jwt
+import requests.{addresses, calls}
+import oauth
+import time
+import url
+
+// A provider ready to use.
+type Known {
+  endpoints: oauth.Endpoints
+  keys: jwks.Remote?
+}
+
+// What the process that keeps it is told.
+enum Ask {
+  Find(settings: oauth.Settings, reply: Channel[Known!])
+  Found(endpoints: oauth.Endpoints, settings: oauth.Settings)
+  Lost(problem: Error, retry_ms: Int)
+  Stop
+}
+
+fn find(box: Channel[Ask], settings: oauth.Settings) -> Known! {
+  let reply: Channel[Known!] = channel()
+  box.send(Find(settings, reply))
+  let late: Known! = Unavailable("oauth: the provider's addresses didn't come in time", {"reason": "provider"})
+  reply.receive_within(settings.timeout_ms + 2000).value() ?? late
+}
+
+// The process: it answers from what it has, and has another process fetch.
+fn keep(provider: oauth.Provider, box: Channel[Ask]) {
+  var known: List[Known] = []
+  var fresh_until = 0
+  var fetching_until = 0
+  var retry_at = 0
+  var problem: Error? = none
+  var waiting: List[Channel[Known!]] = []
+
+  for message in box {
+    let now = time.now_ms()
+    match message {
+      Find(settings, reply) -> {
+        let old = known.len() == 0 or now >= fresh_until
+        if old and now >= fetching_until and now >= retry_at {
+          fetching_until = now + settings.timeout_ms + 1000
+          spawn fetch(provider, settings, box)
+        }
+        if known.len() > 0 {
+          reply.send(known[0])
+        } else if now < fetching_until and waiting.len() < settings.max_waiting {
+          waiting.push(reply)
+        } else {
+          reply.send(trouble(problem))
+        }
+      }
+      Found(endpoints, settings) -> {
+        let before = known.first()
+        let next = Known(endpoints, keys_for(endpoints, before, settings))
+        known = [next]
+        fetching_until = 0
+        fresh_until = now + settings.keep_seconds * 1000
+        for w in waiting {
+          w.send(next)
+        }
+        waiting = []
+      }
+      Lost(e, retry_ms) -> {
+        fetching_until = 0
+        retry_at = now + retry_ms
+        problem = e
+        for w in waiting {
+          w.send(trouble(problem))
+        }
+        waiting = []
+      }
+      Stop -> {
+        for k in known {
+          close(k.keys)
+        }
+        return
+      }
+    }
+  }
+}
+
+private fn trouble(problem: Error?) -> Known! {
+  match problem {
+    some(e) -> return e
+    none -> Unavailable("oauth: too many requests wait for the provider's addresses", {"reason": "provider"})
+  }
+}
+
+private fn close(keys: jwks.Remote?) {
+  match keys {
+    some(k) -> k.close()
+    none -> {}
+  }
+}
+
+// The keys at the provider's address: the ones already kept, when neither
+// the address nor the algorithms changed.
+private fn keys_for(e: oauth.Endpoints, before: Known?, s: oauth.Settings) -> jwks.Remote? {
+  match before {
+    some(k) -> {
+      if k.endpoints.keys == e.keys and k.endpoints.algorithms == e.algorithms {
+        return k.keys
+      }
+      close(k.keys)
+    }
+    none -> {}
+  }
+  if e.keys == "" {
+    return none
+  }
+  let fetch = jwks.Fetch(
+    timeout_ms: s.timeout_ms,
+    max_size: s.max_size,
+    algorithms: public_ones(e.algorithms),
+    ca_file: s.ca_file,
+    allow_http: e.keys.starts_with("http://")
+  )
+  jwks.remote_with(e.keys, fetch) catch _e { return none }
+}
+
+// The algorithms the provider signs with, without "none" and the ones with
+// a shared secret. It says nothing: RS256, the one every provider must have.
+private fn public_ones(said: List[String]) -> List[String] {
+  var out: List[String] = []
+  for a in said {
+    if jwt.PUBLIC_ALGORITHMS.contains(a) {
+      out.push(a)
+    }
+  }
+  out.len() == 0 ? ["RS256"] : out
+}
+
+// ================================================================ fetching
+
+private fn fetch(provider: oauth.Provider, settings: oauth.Settings, box: Channel[Ask]) {
+  match endpoints_of(provider, settings) {
+    ok(e) -> box.send(Found(e, settings))
+    err(e) -> box.send(Lost(e, settings.provider_retry_ms))
+  }
+}
+
+// The provider's addresses: the ones written in it, or its own page's.
+fn endpoints_of(provider: oauth.Provider, settings: oauth.Settings) -> oauth.Endpoints! {
+  if provider.endpoints.token != "" {
+    check_all(provider.endpoints, provider.endpoints.token, settings)
+    return provider.endpoints
+  }
+  addresses.check(provider.issuer, "the provider's address", settings)
+
+  let page = calls.get(page_of(provider), "", settings)
+  if page.code != 200 {
+    addresses.no_answer("{addresses.shown(page_of(provider))} answered {page.code}: is {addresses.shown(provider.issuer)} the provider's address?")?
+  }
+  let e = read(page.body)
+  let named = match provider.issuer_check {
+    // One page for many issuers: it must at least be of the same site.
+    some(_) -> origin(e.issuer) == origin(provider.issuer)
+    none -> e.issuer == provider.issuer
+  }
+  if not named {
+    addresses.bad_setting("the provider calls itself {addresses.quoted(e.issuer)}, not {addresses.quoted(provider.issuer)}: write its address letter for letter")?
+  }
+  check_all(e, provider.issuer, settings)
+  e
+}
+
+private fn origin(address: String) -> String {
+  // A name with \{tenantid} in it is Microsoft's own way to write it.
+  let u = url.parse(address) catch url.Url()
+  u.origin()
+}
+
+/*
+  Where the page is. OpenID Connect puts it after the whole address, and
+  OAuth alone (RFC 8414) between the host and the path.
+*/
+private fn page_of(p: oauth.Provider) -> String {
+  let base = p.issuer.ends_with("/") ? p.issuer.slice(0, p.issuer.len() - 1) : p.issuer
+  if p.openid {
+    return "{base}/.well-known/openid-configuration"
+  }
+  let start = origin(base)
+  "{start}/.well-known/oauth-authorization-server{base.slice(start.len(), base.len())}"
+}
+
+private fn read(page: jsonvalue.Value) -> oauth.Endpoints {
+  oauth.Endpoints(
+    issuer: calls.text_of(page, "issuer"),
+    authorization: calls.text_of(page, "authorization_endpoint"),
+    token: calls.text_of(page, "token_endpoint"),
+    userinfo: calls.text_of(page, "userinfo_endpoint"),
+    keys: calls.text_of(page, "jwks_uri"),
+    revocation: calls.text_of(page, "revocation_endpoint"),
+    introspection: calls.text_of(page, "introspection_endpoint"),
+    device: calls.text_of(page, "device_authorization_endpoint"),
+    pushed: calls.text_of(page, "pushed_authorization_request_endpoint"),
+    logout: calls.text_of(page, "end_session_endpoint"),
+    registration: calls.text_of(page, "registration_endpoint"),
+    algorithms: texts_of(page, "id_token_signing_alg_values_supported"),
+    auth_methods: texts_of(page, "token_endpoint_auth_methods_supported"),
+    says_issuer: is_true(page, "authorization_response_iss_parameter_supported"),
+    wants_pushed: is_true(page, "require_pushed_authorization_requests")
+  )
+}
+
+fn texts_of(tree: jsonvalue.Value, name: String) -> List[String] {
+  var out: List[String] = []
+  for item in (tree.get(name) ?? jsonvalue.empty_object()).items() {
+    match item.as_string() {
+      some(s) -> out.push(s)
+      none -> {}
+    }
+  }
+  out
+}
+
+fn is_true(tree: jsonvalue.Value, name: String) -> Bool {
+  (tree.get(name) ?? jsonvalue.bool(false)).as_bool() ?? false
+}
+
+private fn check_all(e: oauth.Endpoints, from: String, s: oauth.Settings) -> ! {
+  let all = [
+    oauth.Field("the page where people sign in", e.authorization),
+    oauth.Field("the address that gives tokens", e.token),
+    oauth.Field("the address of the profile", e.userinfo),
+    oauth.Field("the address of the keys", e.keys),
+    oauth.Field("the address that takes tokens back", e.revocation),
+    oauth.Field("the address that says what a token is", e.introspection),
+    oauth.Field("the address for devices", e.device),
+    oauth.Field("the address for pushed requests", e.pushed),
+    oauth.Field("the page that signs people out", e.logout),
+    oauth.Field("the address that registers programs", e.registration)
+  ]
+  for a in all {
+    if a.value != "" {
+      addresses.check_found(a.value, a.name, from, s)?
+    }
+  }
+  if e.token == "" {
+    addresses.bad_setting("the provider doesn't say where it gives tokens")?
+  }
+}

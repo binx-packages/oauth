@@ -1,0 +1,13 @@
+/*
+  Auth0: https://auth0.com/docs/get-started/applications/configure-applications-with-oidc-discovery
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider(domain: String) -> oauth.Provider {
+  // Auth0's name for itself ends with a `/`.
+  var p = openid.provider("https://{domain}/")
+  p.name = "auth0"
+  p
+}

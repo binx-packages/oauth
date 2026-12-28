@@ -1,0 +1,25 @@
+{
+  "comment": "Written by binx: the exact version of every package. Commit it.",
+  "packages": {
+    "github.com/binx-packages/jsonvalue": {
+      "version": "v0.1.0",
+      "commit": "faea7a9b4c3ba4c8e18ce19481e0294216ea0d31",
+      "sha256": "b19b9571169137d6d3aaee1817cfb4bc69737077f66f08b11d31973700128f0d"
+    },
+    "github.com/binx-packages/jwks": {
+      "version": "v0.1.0",
+      "commit": "f5affa55cb5ecdfb67baaa93048624f75ea08012",
+      "sha256": "6245d265c4dc25621faacbf6deb96b1a5807c5206317a62ab7afd3afaedbadd6"
+    },
+    "github.com/binx-packages/jwt": {
+      "version": "v0.1.0",
+      "commit": "14cc73521f61acae5d296341a894c10a07f578a0",
+      "sha256": "8ce8ce6d25e959f0c7f12809b2e40fb29ceda6ca4b3778300a1545406b969a21"
+    },
+    "github.com/binx-packages/x509": {
+      "version": "v0.1.0",
+      "commit": "7c71ef32e842a64dd2e9f51f4a370955cc1b3f18",
+      "sha256": "699866ffb27635ffcc5d2f533f849c6cc17306cf9c41fb0dd6dca652375455d4"
+    }
+  }
+}

@@ -1,0 +1,43 @@
+/*
+  Bitbucket: https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/
+*/
+
+import jsonvalue
+import oauth
+import providers.{openid}
+
+fn provider() -> oauth.Provider {
+  oauth.Provider(
+    name: "bitbucket",
+    endpoints: oauth.Endpoints(
+      authorization: "https://bitbucket.org/site/oauth2/authorize",
+      token: "https://bitbucket.org/site/oauth2/access_token",
+      userinfo: "https://api.bitbucket.org/2.0/user"
+    ),
+    scopes: ["account", "email"],
+    auth: "basic",
+    profile: profile_of
+  )
+}
+
+fn profile_of(v: oauth.Visit) -> oauth.User! {
+  let me = v.get(v.endpoints.userinfo)
+  let picture = me.path("links.avatar.href") ?? me
+  var user = oauth.User(
+    id: openid.text(me, "account_id") ?: openid.text(me, "uuid"),
+    name: openid.text(me, "display_name"),
+    nickname: openid.text(me, "nickname"),
+    picture: openid.picture_of(picture.as_string() ?? ""),
+    raw: me.encode()
+  )
+  let page = v.get("{v.endpoints.userinfo}/emails") catch Unauthorized {
+    jsonvalue.empty_object()
+  }
+  for e in (page.get("values") ?? page).items() {
+    if openid.says_yes(e, "is_primary") {
+      user.claimed_email = openid.text(e, "email")
+      user.email = openid.says_yes(e, "is_confirmed") ? user.claimed_email : ""
+    }
+  }
+  user
+}

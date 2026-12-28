@@ -1,0 +1,149 @@
+/*
+  Any provider that speaks OpenID Connect: all it needs is its address. The
+  others that do start from this one, and say only what differs.
+*/
+
+import jsonvalue
+import jwt
+import requests.{addresses, calls, metadata}
+import oauth
+import signing.{id_token, start}
+
+fn provider(address: String) -> oauth.Provider {
+  oauth.Provider(
+    name: addresses.host_of(address),
+    issuer: address,
+    openid: true,
+    scopes: ["openid", "profile", "email"],
+    profile: profile_of
+  )
+}
+
+// A server for tokens alone (RFC 8414).
+fn plain(address: String) -> oauth.Provider {
+  oauth.Provider(name: addresses.host_of(address), issuer: address, profile: profile_of)
+}
+
+/*
+  The ID token says who it is. When it leaves out the name or the email
+  address, as many do to stay short, the userinfo address has them.
+*/
+fn profile_of(v: oauth.Visit) -> oauth.User! {
+  let known = v.claims
+  let whole = text(known, "email") != "" and text(known, "name") != ""
+  let more = whole ? jsonvalue.empty_object() : v.userinfo()
+  user_from(known, more)
+}
+
+fn userinfo(v: oauth.Visit) -> jsonvalue.Value! {
+  let c = v.client
+  if v.endpoints.userinfo == "" or v.tokens.access_token == "" {
+    return jsonvalue.empty_object()
+  }
+  let page = calls.get(v.endpoints.userinfo, v.tokens.access_token, c.settings)
+  calls.check(page, c.provider.name, [v.tokens.access_token])
+
+  var claims = page.body
+  if page.content_type == "application/jwt" {
+    // Signed: it must be the provider's, and for this program.
+    let known = metadata.find(c.box, c.settings)
+    let t = id_token.guard(c, known).max_size(c.settings.max_id_token).without_expiry().verify(page.text)
+    id_token.check_issuer(c, known, t)
+    claims = jsonvalue.parse(t.payload)
+  }
+
+  // The access token could be somebody else's (OpenID Connect Core, 5.3.2).
+  let who = text(v.claims, "sub")
+  if who != "" and text(claims, "sub") != who {
+    addresses.refuse("subject", "{c.provider.name}'s profile is about somebody else than the ID token")?
+  }
+  claims
+}
+
+fn user_of(c: oauth.Client, text: String, nonce: String) -> oauth.User! {
+  start.check(c)
+  if not c.provider.openid {
+    addresses.bad_setting("{c.provider.name} gives no ID tokens")?
+  }
+  let known = metadata.find(c.box, c.settings)
+  let t = id_token.check(c, known, text, id_token.Expected(nonce: nonce))
+  var user = user_from(jsonvalue.parse(t.payload)?, jsonvalue.empty_object())
+  user.provider = c.provider.name
+  user.tokens = oauth.Tokens(id_token: text)
+  user
+}
+
+fn profile(c: oauth.Client, tokens: oauth.Tokens) -> oauth.User! {
+  let known = metadata.find(c.box, c.settings)
+  let claims = if c.provider.openid and tokens.id_token != "" {
+    // Who it was then: the token may have ended since, so only its place
+    // is used, to compare with what the provider says now.
+    jsonvalue.object().string("sub", jwt.unverified(tokens.id_token)?.subject).done()
+  } else {
+    jsonvalue.empty_object()
+  }
+  let read = c.provider.profile
+  var user = read(oauth.Visit(client: c, endpoints: known.endpoints, tokens: tokens, claims: claims))
+  if user.id == "" {
+    addresses.no_answer("{c.provider.name} doesn't say who it is")?
+  }
+  user.provider = c.provider.name
+  user.tokens = tokens
+  user
+}
+
+// ================================================================ claims
+
+fn text(v: jsonvalue.Value, name: String) -> String {
+  calls.text_of(v, name)
+}
+
+// A yes, however it's written: Apple and Cognito send "true" as text, and
+// Microsoft 1.
+fn says_yes(v: jsonvalue.Value, name: String) -> Bool {
+  match v.get(name) {
+    some(x) -> {
+      let word = x.as_string() ?? ""
+      (x.as_bool() ?? false) or word == "true" or word == "1" or (x.as_int() ?? 0) == 1
+    }
+    none -> false
+  }
+}
+
+// Text or a number: GitHub's ids are numbers.
+fn id_text(v: jsonvalue.Value, name: String) -> String {
+  match v.get(name) {
+    some(x) -> x.as_string() ?? x.number_text() ?? ""
+    none -> ""
+  }
+}
+
+// Only an https picture: another kind of address in a page could be a
+// script.
+fn picture_of(address: String) -> String {
+  address.starts_with("https://") ? address : ""
+}
+
+fn user_from(claims: jsonvalue.Value, more: jsonvalue.Value) -> oauth.User {
+  // The ID token is signed, so what it says counts first.
+  var all = more.is_object() ? more : jsonvalue.empty_object()
+  for k in claims.keys() {
+    all = all.with(k, claims.get(k) ?? jsonvalue.Null)
+  }
+
+  // The address and whether it's verified go together: the word of one
+  // isn't taken for the address of the other.
+  let from = text(claims, "email") != "" ? claims : more
+  let email = text(from, "email").trim()
+  let both = "{text(all, "given_name")} {text(all, "family_name")}".trim()
+  let nickname = text(all, "preferred_username") ?: text(all, "nickname")
+  oauth.User(
+    id: text(all, "sub"),
+    name: text(all, "name") ?: both ?: nickname,
+    nickname: nickname,
+    email: says_yes(from, "email_verified") ? email : "",
+    claimed_email: email,
+    picture: picture_of(text(all, "picture")),
+    raw: all.encode()
+  )
+}

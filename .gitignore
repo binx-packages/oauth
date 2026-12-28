@@ -1,0 +1,6 @@
+/examples/binx.lock
+/interop/binx.lock
+/bench/binx.lock
+/bench/data/
+/bench/rust/target/
+.DS_Store

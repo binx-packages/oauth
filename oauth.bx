@@ -1,0 +1,1256 @@
+/*
+  oauth: signing in with Google, GitHub or a company's account, and calling
+  APIs with the tokens they give. The client side of OAuth 2.0 and 2.1, and
+  OpenID Connect.
+
+    let google = oauth.google(client_id, client_secret, "https://shop.example/auth/google/callback")
+      .key(app_key)
+
+    http.routes()
+      .get("/auth/google", google.redirect)
+      .get("/auth/google/callback", google.callback(signed_in))
+
+    fn signed_in(req: http.Request, user: oauth.User) -> http.Response! {
+      // user.id, user.name, user.email
+      http.redirect(user.next)
+    }
+
+  Contents:
+    - the providers, by name and from an address
+    - what a provider is: Provider, Endpoints, Visit
+    - who signed in, and tokens: User, Tokens
+    - Settings, and where sign-ins are kept: Storage
+    - Client: signing in, tokens, signing out
+    - a token kept fresh: Fresh
+    - several providers at once: Providers
+    - for tests: fake
+
+  The folders: signing (the two halves of a sign-in), grants (asking for
+  tokens), logout, requests (addresses, calls, what a provider says of
+  itself), providers (one file each), fakes (the pretend provider).
+*/
+
+import crypto
+import base64
+import grants.{device, fresh, others, tokens}
+import http
+import json
+import jsonvalue
+import jwt
+import logout.{logout}
+import requests.{addresses, calls, metadata}
+import providers.amazon as amazon_site
+import providers.apple as apple_site
+import providers.auth0 as auth0_site
+import providers.bitbucket as bitbucket_site
+import providers.discord as discord_site
+import providers.facebook as facebook_site
+import providers.github as github_site
+import providers.gitlab as gitlab_site
+import providers.google as google_site
+import providers.keycloak as keycloak_site
+import providers.linkedin as linkedin_site
+import providers.microsoft as microsoft_site
+import providers.okta as okta_site
+import providers.openid as openid_site
+import providers.slack as slack_site
+import providers.x as x_site
+import signing.{finish, pending, start}
+import fakes.{pretend}
+import time
+
+// ================================================================ the providers, by name
+
+// Google. For one company's accounts only:
+// `.with("hd", "shop.example").require_claim("hd", "shop.example")`.
+fn google(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(google_site.provider(), client_id, client_secret, redirect_uri)
+}
+
+fn github(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(github_site.provider("https://github.com", "https://api.github.com"), client_id, client_secret, redirect_uri)
+}
+
+// A company's own GitHub: `address` is "https://github.shop.example".
+fn github_at(address: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  let base = without_slash(address)
+  custom(github_site.provider(base, "{base}/api/v3"), client_id, client_secret, redirect_uri)
+}
+
+/*
+  Microsoft. `tenant` says whose accounts: your company's tenant id for
+  yours only, "organizations" for any company's, "consumers" for personal
+  ones, "common" for all.
+*/
+fn microsoft(tenant: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(microsoft_site.provider(tenant), client_id, client_secret, redirect_uri)
+}
+
+// Apple. The answer comes as a form: the callback is a `.post` route.
+fn apple(client_id: String, key: AppleKey, redirect_uri: String) -> Client {
+  custom(apple_site.provider(key), client_id, "", redirect_uri)
+}
+
+fn facebook(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(facebook_site.provider(facebook_site.VERSION), client_id, client_secret, redirect_uri)
+}
+
+// Facebook with another version of its API, "v24.0".
+fn facebook_with(version: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(facebook_site.provider(version), client_id, client_secret, redirect_uri)
+}
+
+fn gitlab(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  gitlab_at("https://gitlab.com", client_id, client_secret, redirect_uri)
+}
+
+// A company's own GitLab: `address` is "https://gitlab.shop.example".
+fn gitlab_at(address: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(gitlab_site.provider(without_slash(address)), client_id, client_secret, redirect_uri)
+}
+
+fn linkedin(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(linkedin_site.provider(), client_id, client_secret, redirect_uri)
+}
+
+fn slack(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(slack_site.provider(), client_id, client_secret, redirect_uri)
+}
+
+fn discord(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(discord_site.provider(), client_id, client_secret, redirect_uri)
+}
+
+fn bitbucket(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(bitbucket_site.provider(), client_id, client_secret, redirect_uri)
+}
+
+// X, once called Twitter.
+fn x(client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(x_site.provider(), client_id, client_secret, redirect_uri)
+}
+
+// Okta. `address` is "https://shop.okta.com", or one of its authorization
+// servers, "https://shop.okta.com/oauth2/default".
+fn okta(address: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(okta_site.provider(address), client_id, client_secret, redirect_uri)
+}
+
+// Auth0. `domain` is "shop.ca.auth0.com", or your own domain there.
+fn auth0(domain: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(auth0_site.provider(domain), client_id, client_secret, redirect_uri)
+}
+
+// Keycloak. `realm` is the address with the realm in it:
+// "https://sso.shop.example/realms/shop".
+fn keycloak(realm: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(keycloak_site.provider(realm), client_id, client_secret, redirect_uri)
+}
+
+// Amazon Cognito. `pool` is the user pool's id, "ca-central-1_AbCdEf123".
+fn cognito(pool: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(amazon_site.provider(pool), client_id, client_secret, redirect_uri)
+}
+
+/*
+  Any other provider that speaks OpenID Connect, from its address, letter
+  for letter as it writes it: "https://sso.shop.example". It's called by its
+  host; `named` gives it another name.
+*/
+fn openid(address: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(openid_site.provider(address), client_id, client_secret, redirect_uri)
+}
+
+/*
+  A server that speaks OAuth and not OpenID Connect, from its address
+  (RFC 8414): for tokens to call its API. It can't say who somebody is, so
+  this asks for tokens only.
+*/
+fn server(address: String, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  custom(openid_site.plain(address), client_id, client_secret, redirect_uri).tokens_only()
+}
+
+/*
+  A provider you describe. Make the client once, when the program starts:
+  one process keeps the provider's addresses and keys.
+*/
+fn custom(provider: Provider, client_id: String, client_secret: String, redirect_uri: String) -> Client {
+  let box: Channel[metadata.Ask] = channel()
+  spawn metadata.keep(provider, box)
+  Client(
+    provider: provider,
+    id: client_id,
+    secret: client_secret,
+    redirect_uri: redirect_uri,
+    box: box,
+    wanted: provider.scopes
+  )
+}
+
+private fn without_slash(address: String) -> String {
+  address.ends_with("/") ? address.slice(0, address.len() - 1) : address
+}
+
+// A new key for `.key(...)`: 32 random bytes as text. Make it once, and
+// keep it with the program's other secrets.
+fn new_key() -> String {
+  base64.url_encode(crypto.random_bytes(32))
+}
+
+// The moment, in seconds since 1970, or the one the settings say.
+fn now(settings: Settings) -> Int {
+  settings.clock >= 0 ? settings.clock : time.now().ns / 1_000_000_000
+}
+
+// ================================================================ what a provider is
+
+/*
+  Where people sign in, and what is special about it. For `custom`:
+
+    oauth.Provider(
+      name: "bixi",
+      endpoints: oauth.Endpoints(authorization: "https://...", token: "https://..."),
+      scopes: ["profile"],
+      profile: read_bixi,
+    )
+
+  `profile` turns what the provider says into a User.
+*/
+type Provider {
+  // Lowercase letters and digits: it's in the cookie's name, and with the
+  // person's id it's `user.key()`.
+  name: String
+
+  profile: fn(Visit) -> User!
+
+  // Its address, where its own page about itself is. Empty when
+  // `endpoints` says everything.
+  issuer: String = ""
+  endpoints: Endpoints = Endpoints()
+
+  // Whether it speaks OpenID Connect, and so signs who the person is.
+  openid: Bool = false
+
+  // It gives an ID token even when nobody asked with the scope "openid".
+  always_identity: Bool = false
+
+  scopes: List[String] = []
+  separator: String = " "
+
+  // How the program proves who it is: "basic", "post", "client_secret_jwt",
+  // "private_key_jwt" or "none". "": what the provider's page says.
+  auth: String = ""
+
+  // PKCE ties the answer to this sign-in. Only for the few that refuse it.
+  pkce: Bool = true
+
+  // It doesn't put the nonce in its tokens. A wrong one is still refused.
+  nonce_optional: Bool = false
+
+  // The answer comes as a form (POST), not in the address.
+  form_post: Bool = false
+
+  // Its ID tokens may call it by these names too.
+  other_issuers: List[String] = []
+
+  // For one page that serves many issuers: whether a token's is right.
+  issuer_check: (fn(String, jwt.Token) -> Bool)? = none
+
+  // For a secret that must be made each time, like Apple's.
+  make_secret: (fn(Client) -> String!)? = none
+
+  // A signed proof must name the address that gives tokens.
+  token_audience: Bool = false
+
+  // What it calls the page to come back to after signing out.
+  logout_field: String = "post_logout_redirect_uri"
+}
+
+// A provider's addresses, and what its page says it can do.
+type Endpoints {
+  issuer: String = ""
+  authorization: String = ""
+  token: String = ""
+  userinfo: String = ""
+  keys: String = ""
+  revocation: String = ""
+  introspection: String = ""
+  device: String = ""
+  pushed: String = ""
+  logout: String = ""
+  registration: String = ""
+
+  algorithms: List[String] = []
+  auth_methods: List[String] = []
+
+  // Its answers always say who they're from (RFC 9207).
+  says_issuer: Bool = false
+
+  // It takes only requests pushed to it first (RFC 9126).
+  wants_pushed: Bool = false
+}
+
+// A name and a value of a form or an address.
+type Field {
+  name: String
+  value: String
+}
+
+/*
+  What a provider's `profile` function reads to say who signed in: the
+  claims of the ID token, already checked, and the provider's API.
+*/
+type Visit {
+  client: Client
+  endpoints: Endpoints
+  tokens: Tokens
+  claims: jsonvalue.Value
+
+  // What the visitor came back with, "name=value&...": from anybody.
+  answer: String = ""
+
+  // A page of the provider's API, asked with the access token.
+  fn get(self, address: String) -> jsonvalue.Value! {
+    addresses.check(address, "the address of the profile", self.client.settings)
+    let page = calls.get(address, self.tokens.access_token, self.client.settings)
+    calls.check(page, self.client.provider.name, [self.tokens.access_token])
+    page.body
+  }
+
+  // The claims of the userinfo address, about the same person as the ID
+  // token. Empty when the provider has no such address.
+  fn userinfo(self) -> jsonvalue.Value! {
+    openid_site.userinfo(self)
+  }
+}
+
+// What signs Apple's secret: the key file (.p8) of "Sign in with Apple".
+type AppleKey {
+  // The ten characters of your team, and of the key.
+  team: String
+  key_id: String
+
+  // The file's text, "-----BEGIN PRIVATE KEY-----...".
+  #[Sensitive]
+  pem: String
+}
+
+// ================================================================ who signed in, and tokens
+
+/*
+  Who signed in. Know people by `key()` and nothing else: a name can be
+  anything, and an email address can change hands.
+*/
+type User {
+  // The provider's name for the person. It never changes.
+  id: String = ""
+  name: String = ""
+  nickname: String = ""
+
+  /*
+    The email address, only when the provider says it's theirs. "" when it
+    doesn't say so, and then `claimed_email` has what it said: anybody can
+    write somebody else's address there.
+  */
+  email: String = ""
+  claimed_email: String = ""
+
+  // The address of a picture, https only.
+  picture: String = ""
+
+  // Everything the provider said, as JSON text: `read` gives your type.
+  raw: String = "\{\}"
+
+  provider: String = ""
+  tokens: Tokens = Tokens()
+
+  // The page to go to, and the note, that the sign-in was begun with.
+  next: String = "/"
+  note: String = ""
+
+  // "google:1137..." : who this is, for your table of accounts.
+  fn key(self) -> String {
+    "{self.provider}:{self.id}"
+  }
+
+  fn email_verified(self) -> Bool {
+    self.email != ""
+  }
+
+  // What the provider said, as your own type.
+  fn read[T](self) -> T! {
+    json.decode(self.raw)
+  }
+}
+
+/*
+  A User from OpenID Connect's usual claims, for a `profile` function of
+  yours. `more` counts where `claims` says nothing.
+*/
+fn user_from(claims: jsonvalue.Value, more: jsonvalue.Value) -> User {
+  openid_site.user_from(claims, more)
+}
+
+/*
+  What a provider gives. They open somebody's account there: logs and
+  `json.encode` hide them. Keep them with `sealed`, never as they are.
+*/
+type Tokens {
+  #[Sensitive]
+  access_token: String = ""
+
+  // For new tokens, when these end. "" when the provider gave none.
+  #[Sensitive]
+  refresh_token: String = ""
+
+  #[Sensitive]
+  id_token: String = ""
+
+  token_type: String = "Bearer"
+
+  // Seconds since 1970; none when the provider doesn't say.
+  expires_at: Int? = none
+
+  // What was allowed, which can be less than what was asked.
+  scope: String = ""
+
+  // What an exchange gave.
+  issued_type: String = ""
+
+  // The whole answer, as JSON text.
+  #[Sensitive]
+  raw: String = ""
+
+  fn expired(self) -> Bool {
+    match self.expires_at {
+      some(at) -> at <= time.now().ns / 1_000_000_000
+      none -> false
+    }
+  }
+
+  fn scopes(self) -> List[String] {
+    var out: List[String] = []
+    for s in self.scope.split(" ") {
+      if s != "" {
+        out.push(s)
+      }
+    }
+    out
+  }
+
+  fn has_scope(self, name: String) -> Bool {
+    self.scopes().contains(name)
+  }
+
+  // Encrypted text to keep in a database: `oauth.unsealed` opens it.
+  fn sealed(self, key: String) -> String! {
+    pending.seal(json.encode_with_secrets(self), [key], "tokens")
+  }
+}
+
+// The tokens that `sealed` closed. Invalid with another key, or when the
+// text was changed.
+fn unsealed(text: String, key: String) -> Tokens! {
+  let read: Tokens? = json.decode(pending.open(text, [key], "tokens")? ?? "")
+  match read {
+    some(t) -> t
+    none -> Invalid("oauth: these tokens were sealed with another key, or changed", {"reason": "sealed"})
+  }
+}
+
+// ================================================================ settings
+
+type Settings {
+  // A request to the provider must end in this time.
+  timeout_ms: Int = 10000
+
+  // The largest answer of a provider, in bytes, and how deep its JSON.
+  max_size: Int = 1048576
+  max_depth: Int = 32
+
+  // The most fields in an answer that is a form.
+  max_fields: Int = 100
+
+  // The longest answer a visitor comes back with, and the longest ID token.
+  max_answer: Int = 65536
+  max_id_token: Int = 65536
+
+  // How long a person has to sign in at the provider.
+  sign_in_seconds: Int = 600
+
+  // How far two computers' clocks may be apart.
+  leeway_seconds: Int = 60
+
+  // The oldest logout token taken.
+  logout_seconds: Int = 300
+
+  // How long the provider's addresses are kept before they're asked again.
+  keep_seconds: Int = 86400
+
+  // After a failure, how long before they're asked again.
+  provider_retry_ms: Int = 1000
+
+  // Requests that wait for them at once.
+  max_waiting: Int = 10000
+
+  // The longest path to go to after signing in.
+  max_next: Int = 1000
+
+  // "": `__Host-oauth_` and the provider's name.
+  cookie_name: String = ""
+
+  // The longest cookie. Browsers drop one of more than 4096 bytes, name
+  // included, without a word.
+  max_cookie: Int = 3900
+
+  // A token kept fresh is renewed this long before it ends, and after a
+  // failure tried again after this long.
+  refresh_seconds: Int = 60
+  retry_seconds: Int = 5
+
+  // Who a signed proof is for, when the provider wants another name.
+  assertion_audience: String = ""
+
+  // A file with your own certificate authority, "" for the system's.
+  ca_file: String = ""
+
+  // http:// is refused, except on this computer. Only for a private network
+  // that nobody else is on, such as two containers.
+  allow_http: Bool = false
+
+  // For tests: the time, in seconds since 1970, and how long a device's
+  // second lasts.
+  clock: Int = -1
+  device_wait_ms: Int = 1000
+}
+
+/*
+  Where sign-ins wait, when a cookie isn't where you want them: a database,
+  Redis. Then an answer can be used only once, even with the same cookie.
+*/
+interface Storage {
+  // Keeps `data` for this many seconds.
+  fn put(self, id: String, data: String, seconds: Int) -> !
+
+  // Gives it back and deletes it, in one step: in SQL,
+  // `delete from sign_ins where id = {id} returning data`. none when it
+  // isn't there, or is too old.
+  fn take(self, id: String) -> String?!
+}
+
+// Sign-ins kept in this program's memory: for one server, and for tests.
+type Memory implements Storage {
+  box: Channel[MemoryAsk]
+
+  fn put(self, id: String, data: String, seconds: Int) -> ! {
+    self.box.send(Put(id, data, time.now_ms() + seconds * 1000))
+  }
+
+  fn take(self, id: String) -> String?! {
+    let reply: Channel[Kept] = channel()
+    self.box.send(Take(id, reply))
+    let k = reply.receive() ?? Kept("", 0)
+    if k.until <= time.now_ms() {
+      return none
+    }
+    k.data
+  }
+
+  // Ends the process that keeps them.
+  fn close(self) {
+    self.box.close()
+  }
+}
+
+type Kept {
+  data: String
+  until: Int
+}
+
+enum MemoryAsk {
+  Put(id: String, data: String, until: Int)
+  Take(id: String, reply: Channel[Kept])
+}
+
+// At most `most` sign-ins at once: the oldest go first.
+fn memory(most: Int) -> Memory {
+  let box: Channel[MemoryAsk] = channel()
+  spawn keep_memory(box, most < 1 ? 1 : most)
+  Memory(box)
+}
+
+private fn keep_memory(box: Channel[MemoryAsk], most: Int) {
+  var held: Map[String, Kept] = {}
+  var order: List[String] = []
+
+  // Where the names not looked at yet begin.
+  var next = 0
+  for m in box {
+    match m {
+      Put(id, data, until) -> {
+        held[id] = Kept(data, until)
+        order.push(id)
+        while held.len() > most {
+          held.remove(order[next])
+          next += 1
+        }
+        if order.len() > most * 2 {
+          // The names that are gone leave the list now and then.
+          var left: List[String] = []
+          for i in next..order.len() {
+            if held.has(order[i]) {
+              left.push(order[i])
+            }
+          }
+          order = left
+          next = 0
+        }
+      }
+      Take(id, reply) -> {
+        reply.send(held[id] ?? Kept("", 0))
+        held.remove(id)
+      }
+    }
+  }
+}
+
+// ================================================================ Client
+
+/*
+  Your program, as one provider knows it. Make it once, when the program
+  starts. Each setting gives a client with one more; none changes the one
+  before.
+*/
+type Client {
+  provider: Provider
+  id: String
+
+  #[Sensitive]
+  secret: String
+
+  redirect_uri: String
+  box: Channel[metadata.Ask]
+  wanted: List[String]
+
+  #[Sensitive]
+  keys: List[String] = []
+  storage: Storage? = none
+  signer: jwt.Key? = none
+  method: String = ""
+  fields: List[Field] = []
+  resources: List[String] = []
+  push: Bool = false
+  only_tokens: Bool = false
+  newest_sign_in: Int = -1
+  audiences: List[String] = []
+  claims: List[Field] = []
+  rules: List[fn(jwt.Token) -> !] = []
+  loggers: List[fn(Error)] = []
+  failed: (fn(http.Request, Error) -> http.Response!)? = none
+  settings: Settings = Settings()
+
+  // ---------------------------------------------------------------- settings
+
+  /*
+    What encrypts the cookie that travels with the visitor: 32 characters
+    or more, made at random, the same on all your servers. To change it,
+    call it again with the old one: the first encrypts, all of them open.
+  */
+  fn key(self, secret: String) -> Client {
+    var c = self
+    c.keys.push(secret)
+    c
+  }
+
+  // Keep sign-ins here, and only a random name in the cookie.
+  fn keep_in(self, storage: Storage) -> Client {
+    var c = self
+    c.storage = storage
+    c
+  }
+
+  // What to ask for, instead of the provider's usual.
+  fn scopes(self, names: List[String]) -> Client {
+    var c = self
+    c.wanted = names
+    c
+  }
+
+  // One more thing to ask for.
+  fn scope(self, name: String) -> Client {
+    var c = self
+    if not c.wanted.contains(name) {
+      c.wanted.push(name)
+    }
+    c
+  }
+
+  // One more value for the page where people sign in:
+  // `.with("prompt", "select_account")`, `.with("login_hint", email)`.
+  fn with(self, name: String, value: String) -> Client {
+    var c = self
+    var kept: List[Field] = []
+    for f in c.fields {
+      if f.name != name {
+        kept.push(f)
+      }
+    }
+    kept.push(Field(name, value))
+    c.fields = kept
+    c
+  }
+
+  // The API the tokens are for (RFC 8707). Call it again for another one.
+  fn resource(self, address: String) -> Client {
+    var c = self
+    c.resources.push(address)
+    c
+  }
+
+  // How the program proves who it is, when the provider's page is wrong
+  // about it: "basic", "post", "client_secret_jwt", "private_key_jwt",
+  // "none".
+  fn auth(self, method: String) -> Client {
+    var c = self
+    c.method = method
+    c
+  }
+
+  // Prove who the program is with this private key, not a secret
+  // (private_key_jwt): the provider knows only its public half.
+  fn sign_with(self, key: jwt.Key) -> Client {
+    var c = self
+    c.signer = key
+    c
+  }
+
+  // Send the request to the provider first, and only its name through the
+  // browser (RFC 9126).
+  fn pushed(self) -> Client {
+    var c = self
+    c.push = true
+    c
+  }
+
+  // The person must have typed their password in the last `seconds`: 0 for
+  // now, before something dangerous.
+  fn max_age(self, seconds: Int) -> Client {
+    var c = self
+    c.newest_sign_in = seconds
+    c
+  }
+
+  // A claim that the ID token must have, with exactly this text.
+  fn require_claim(self, name: String, value: String) -> Client {
+    var c = self
+    c.claims.push(Field(name, value))
+    c
+  }
+
+  // A check of yours on the ID token, after all the others.
+  fn check(self, rule: fn(jwt.Token) -> !) -> Client {
+    var c = self
+    c.rules.push(rule)
+    c
+  }
+
+  // Take ID tokens that are also for this other program of yours.
+  fn trust_audience(self, client_id: String) -> Client {
+    var c = self
+    c.audiences.push(client_id)
+    c
+  }
+
+  // Ask for tokens to call an API, and not for who the person is.
+  fn tokens_only(self) -> Client {
+    var c = self
+    c.only_tokens = true
+    c
+  }
+
+  // Another name for the provider: two that `openid` made, say.
+  fn named(self, name: String) -> Client {
+    var c = self
+    c.provider.name = name
+    c
+  }
+
+  fn with_settings(self, settings: Settings) -> Client {
+    var c = self
+    c.settings = settings
+    c
+  }
+
+  // Called with everything that goes wrong in `redirect`, `callback` and
+  // `logged_out`: visitors aren't told why. No secret is in the message.
+  fn log(self, write: fn(Error)) -> Client {
+    var c = self
+    c.loggers.push(write)
+    c
+  }
+
+  // What the visitor sees when it goes wrong. `e.fields["reason"]` is
+  // "denied" for someone who changed their mind.
+  fn on_failure(self, show: fn(http.Request, Error) -> http.Response!) -> Client {
+    var c = self
+    c.failed = show
+    c
+  }
+
+  // ---------------------------------------------------------------- signing in
+
+  /*
+    The first route: sends the visitor to the provider. After signing in
+    they can go on to the page `?next=/orders` of the address says, which
+    must be one of this site.
+  */
+  fn redirect(self, req: http.Request) -> http.Response! {
+    self.start(req.query("next").text() ?? "/", "") catch e {
+      return self.sorry(req, e)
+    }
+  }
+
+  // `redirect`, choosing the page yourself. The note comes back in
+  // `user.note`, and the visitor can't read it.
+  fn start(self, next: String, note: String) -> http.Response! {
+    let b = self.begin(next, note)
+    pending.with_cookie(self, private_page(http.redirect_away(b.address)), b.saved)
+  }
+
+  /*
+    The second route: checks what the visitor came back with, and calls
+    `signed_in` with who it is. It gives the answer to show.
+
+      .get("/auth/google/callback", google.callback(signed_in))
+  */
+  fn callback(self, signed_in: fn(http.Request, User) -> http.Response!) -> fn(http.Request) -> http.Response! {
+    fn(req: http.Request) -> http.Response! {
+      let res = match self.user(req) {
+        ok(user) -> http.answer(signed_in(req, user))
+        err(e) -> http.answer(self.sorry(req, e))
+      }
+      self.forget(res)
+    }
+  }
+
+  // Who came back, for a route of your own. End with `forget`.
+  fn user(self, req: http.Request) -> User! {
+    let saved = req.cookie(pending.cookie_name(self)).text() ?? ""
+    self.finish(saved, req.method == "POST" and self.provider.form_post ? req.body : req.query_string)
+  }
+
+  // The same answer, removing the cookie: an answer is for one use.
+  fn forget(self, res: http.Response) -> http.Response {
+    pending.without_cookie(self, private_page(res))
+  }
+
+  /*
+    `redirect` without a web server: the address to open, and a text to keep
+    until the answer comes. For a program on somebody's computer.
+  */
+  fn begin(self, next: String, note: String) -> Begin! {
+    start.begin(self, next, note)
+  }
+
+  // `callback` without one: `answer` is what follows the `?` of the address
+  // the person came back to.
+  fn finish(self, saved: String, answer: String) -> User! {
+    finish.finish(self, saved, answer)
+  }
+
+  /*
+    Who an ID token is about, when something else got it: a phone's app, or
+    Google's button in a page. `nonce` is the one your page asked with, ""
+    if it can't. Never take an access token for this: it doesn't say which
+    program it was made for.
+  */
+  fn user_of(self, id_token: String, nonce: String) -> User! {
+    openid_site.user_of(self, id_token, nonce)
+  }
+
+  // The profile again, with tokens that this client got.
+  fn profile(self, tokens: Tokens) -> User! {
+    openid_site.profile(self, tokens)
+  }
+
+  // What a visitor is told when it goes wrong: nothing of why.
+  private fn sorry(self, req: http.Request, e: Error) -> http.Response! {
+    self.tell(e)
+    match self.failed {
+      some(show) -> return show(req, e)
+      none -> {}
+    }
+    if (e.fields["reason"] ?? "") == "settings" {
+      // The program's own mistake: a 500, and the reason in its error log.
+      return error(e.message)
+    }
+    match e.kind {
+      Unavailable -> Unavailable("signing in doesn't work now: try again later")
+      _ -> Unauthorized("the sign-in didn't work: try again")
+    }
+  }
+
+  // Tells the loggers.
+  fn tell(self, e: Error) {
+    for write in self.loggers {
+      write(e)
+    }
+  }
+
+  // ---------------------------------------------------------------- tokens
+
+  // New tokens for old ones. Keep what this gives: many providers take the
+  // old refresh token back at once.
+  fn refresh(self, old: Tokens) -> Tokens! {
+    tokens.refresh(self, old)
+  }
+
+  // Tokens for the program itself, with no person (client credentials).
+  fn own_tokens(self) -> Tokens! {
+    tokens.request(self, tokens.with_resources(self, tokens.with_scope(self, [Field("grant_type", "client_credentials")])))
+  }
+
+  // Tokens for a signed text (RFC 7523): how Google's service accounts ask.
+  fn tokens_for(self, assertion: String) -> Tokens! {
+    let fields = [Field("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer"), Field("assertion", assertion)]
+    tokens.request(self, tokens.with_scope(self, fields))
+  }
+
+  // A token for another one (RFC 8693): with fewer rights, for another API,
+  // or on somebody's behalf.
+  fn exchange(self, x: Exchange) -> Tokens! {
+    others.exchange(self, x)
+  }
+
+  // Starts a sign-in on a device without a keyboard: show `code` and
+  // `address`, then `wait_for` it.
+  fn device(self) -> Device! {
+    device.start(self)
+  }
+
+  // Waits until the person typed the code, and gives the tokens.
+  fn wait_for(self, d: Device) -> Tokens! {
+    device.wait(self, d)
+  }
+
+  // Asks once if they did, for a loop of your own.
+  fn poll(self, d: Device) -> Polled! {
+    device.poll(self, d)
+  }
+
+  // Takes the tokens back at the provider: the refresh token, or else the
+  // access token.
+  fn revoke(self, t: Tokens) -> ! {
+    if t.refresh_token != "" {
+      return others.revoke(self, t.refresh_token, "refresh_token")
+    }
+    others.revoke(self, t.access_token, "access_token")
+  }
+
+  // What the provider says of a token somebody sent you, for an API of
+  // yours. `active` is false for one that isn't good.
+  fn introspect(self, token: String) -> Introspection! {
+    others.introspect(self, token)
+  }
+
+  // ---------------------------------------------------------------- a fresh token
+
+  /*
+    A token that's always good, for calling the provider's API. `save` is
+    called with the new tokens each time they change, before anybody gets
+    them. When it fails, it's called again with the same ones.
+  */
+  fn fresh(self, tokens: Tokens, save: fn(Tokens) -> !) -> Fresh {
+    fresh_with(tokens, fn(old: Tokens) => self.refresh(old), save, self.settings)
+  }
+
+  // The same for the program's own tokens: asked for when first needed.
+  fn own_fresh(self) -> Fresh {
+    fresh_with(Tokens(), fn(_old: Tokens) => self.own_tokens(), fn(_new: Tokens) -> ! {}, self.settings)
+  }
+
+  // ---------------------------------------------------------------- signing out
+
+  /*
+    Sends the visitor to the provider to sign out there too, and then to
+    `back_to`, which the provider must know. End your own session first.
+    `tokens` are the ones of the sign-in: many providers want its ID token.
+  */
+  fn logout(self, tokens: Tokens, back_to: String) -> http.Response! {
+    private_page(http.redirect_away(logout.address(self, tokens.id_token, back_to)?))
+  }
+
+  /*
+    The route (POST) that the provider calls when somebody signs out
+    elsewhere: `signed_out` ends their sessions here.
+
+      .post("/auth/keycloak/logout", keycloak.logged_out(signed_out))
+  */
+  fn logged_out(self, signed_out: fn(LoggedOut) -> !) -> fn(http.Request) -> http.Response! {
+    fn(req: http.Request) -> http.Response! {
+      logout.answer(self, req, signed_out)
+    }
+  }
+
+  // Checks a logout token, for a route of your own.
+  fn read_logout(self, token: String) -> LoggedOut! {
+    logout.check(self, token)
+  }
+
+  // ---------------------------------------------------------------- the provider
+
+  // Gets the provider's addresses now, so that a wrong setting stops the
+  // program when it starts and not at the first visitor.
+  fn ready(self) -> ! {
+    start.check(self)
+    pending.check(self)
+    let _ = metadata.find(self.box, self.settings)
+  }
+
+  // The provider's addresses.
+  fn endpoints(self) -> Endpoints! {
+    metadata.find(self.box, self.settings).endpoints
+  }
+
+  // Ends the process that keeps them, for a program that makes many.
+  fn close(self) {
+    self.box.send(metadata.Stop)
+  }
+}
+
+// An answer that no cache keeps, and whose address (it can hold a code)
+// isn't told to the next site.
+private fn private_page(res: http.Response) -> http.Response {
+  res.with_header("Cache-Control", "no-store").with_header("Referrer-Policy", "no-referrer")
+}
+
+// A sign-in begun without a web server.
+type Begin {
+  // Where the person signs in.
+  address: String
+
+  // To give to `finish`, and to nobody else.
+  #[Sensitive]
+  saved: String
+}
+
+// A device that waits for somebody to sign in elsewhere.
+type Device {
+  // What to show: the short code, and the page to type it on.
+  code: String
+  address: String
+
+  // The page with the code already in it, for a QR code. Can be "".
+  whole_address: String
+
+  #[Sensitive]
+  device_code: String
+  expires_at: Int
+  wait_seconds: Int
+}
+
+// What `poll` found: the tokens, or the seconds to wait before the next.
+type Polled {
+  tokens: Tokens?
+  wait_seconds: Int
+}
+
+// A token to exchange. The kinds: "access_token", "refresh_token",
+// "id_token", "jwt", "saml1", "saml2", or a whole name.
+type Exchange {
+  #[Sensitive]
+  token: String
+  kind: String = "access_token"
+
+  // Who acts for the token's person, when it isn't the person.
+  #[Sensitive]
+  actor: String = ""
+  actor_kind: String = "access_token"
+
+  wanted_kind: String = ""
+  audience: String = ""
+  scope: String = ""
+}
+
+// What a provider says of a token. All empty when it isn't good.
+type Introspection {
+  active: Bool = false
+  scope: String = ""
+  client_id: String = ""
+  subject: String = ""
+  username: String = ""
+  issuer: String = ""
+  audience: List[String] = []
+  expires_at: Int = 0
+  raw: String = "\{\}"
+}
+
+// Somebody who signed out at the provider: all their sessions, or only the
+// one called `session` when it isn't "".
+type LoggedOut {
+  provider: String
+  user_id: String
+  session: String
+
+  // The notice's own name: the same one twice is a copy.
+  token_id: String
+}
+
+// What a provider gave a program that registered itself.
+type Registered {
+  client_id: String
+
+  #[Sensitive]
+  client_secret: String
+
+  #[Sensitive]
+  raw: String
+}
+
+/*
+  Registers a program with a provider that allows it (RFC 7591). `about`
+  has the standard's names: redirect_uris, client_name.
+
+    let me = oauth.register("https://sso.shop.example", {"client_name": "Shop"}, oauth.Settings())
+*/
+fn register(address: String, about: Json, settings: Settings) -> Registered! {
+  others.register(openid_site.provider(address), jsonvalue.parse(about)?, settings)
+}
+
+// ================================================================ a token kept fresh
+
+/*
+  A token that's renewed when it's about to end, once, however many
+  processes need it at that moment. Make one for each account, and share it.
+*/
+type Fresh {
+  box: Channel[fresh.Ask]
+  wait_ms: Int
+
+  // A good access token.
+  fn token(self) -> String! {
+    self.tokens().access_token
+  }
+
+  fn tokens(self) -> Tokens! {
+    fresh.ask(self.box, "", self.wait_ms)
+  }
+
+  // A request with the token: `api.http().get("https://api.example.com/me")`.
+  // Only for the API the token is for: whoever gets it can use it.
+  fn http(self) -> http.Pending! {
+    http.with_token(self.token()?)
+  }
+
+  // Another token, after an API answered 401 to this one.
+  fn instead_of(self, refused: String) -> String! {
+    fresh.ask(self.box, refused, self.wait_ms).access_token
+  }
+
+  // Ends the process that keeps it.
+  fn close(self) {
+    self.box.send(fresh.Stop)
+  }
+}
+
+/*
+  `client.fresh` with a renewal of your own. With several servers, it's here
+  that they agree: lock the row of the tokens, read it again, and refresh
+  only when another server didn't already.
+*/
+fn fresh_with(first: Tokens, renew: fn(Tokens) -> Tokens!, save: fn(Tokens) -> !, settings: Settings) -> Fresh {
+  let box: Channel[fresh.Ask] = channel()
+  spawn fresh.keep(first, fresh.Work(renew, save), fresh.Rules(settings.refresh_seconds, settings.retry_seconds), box)
+  Fresh(box, 2 * settings.timeout_ms + 5000)
+}
+
+// ================================================================ several providers
+
+/*
+  Several providers behind the same two routes:
+
+    let social = oauth.any([google, github])
+
+    http.routes()
+      .get('/auth/{provider}', social.redirect)
+      .get('/auth/{provider}/callback', social.callback(signed_in))
+*/
+type Providers {
+  clients: List[Client]
+
+  // The one called `name`; NotFound for another name.
+  fn named(self, name: String) -> Client! {
+    for c in self.clients {
+      if c.provider.name == name {
+        return c
+      }
+    }
+    NotFound("there is no sign-in called that")
+  }
+
+  fn redirect(self, req: http.Request) -> http.Response! {
+    self.named(req.param("provider").text() ?? "").redirect(req)
+  }
+
+  fn callback(self, signed_in: fn(http.Request, User) -> http.Response!) -> fn(http.Request) -> http.Response! {
+    fn(req: http.Request) -> http.Response! {
+      let answer = self.named(req.param("provider").text() ?? "").callback(signed_in)
+      answer(req)
+    }
+  }
+
+  fn names(self) -> List[String] {
+    var out: List[String] = []
+    for c in self.clients {
+      out.push(c.provider.name)
+    }
+    out
+  }
+}
+
+/*
+  These providers together. Each needs a name and a callback address of its
+  own: with a shared one, an answer of one could be taken for another's.
+*/
+fn any(clients: List[Client]) -> Providers! {
+  for i in 0..clients.len() {
+    for j in 0..i {
+      if clients[i].provider.name == clients[j].provider.name {
+        addresses.bad_setting("two providers are called {clients[i].provider.name}: name one with .named(...)")?
+      }
+      if clients[i].redirect_uri == clients[j].redirect_uri {
+        addresses.bad_setting("{clients[i].provider.name} and {clients[j].provider.name} come back to the same address: give each its own")?
+      }
+    }
+  }
+  Providers(clients)
+}
+
+// ================================================================ for tests
+
+/*
+  Pretends that this person signs in with the provider: no network, and
+  every check of this program still runs. For this process and the ones it
+  starts afterwards.
+
+    oauth.fake("google", oauth.User(id: "1", name: "Ana Tremblay", email: "ana@example.com"))
+    let res = oauth.visit(routes(), "/auth/google")
+*/
+fn fake(provider: String, user: User) {
+  pretend.set(provider, pretend.Answer(person: user))
+}
+
+// Pretends that the provider says no: "access_denied" when the person
+// changes their mind.
+fn fake_failure(provider: String, code: String) {
+  pretend.set(provider, pretend.Answer(error: code))
+}
+
+fn stop_faking(provider: String) {
+  pretend.stop(provider)
+}
+
+// Goes through the two routes as a browser does, and gives the last answer.
+fn visit(app: http.Routes, address: String) -> http.Response {
+  pretend.visit(app, address)
+}

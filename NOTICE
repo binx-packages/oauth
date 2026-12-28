@@ -1,0 +1,14 @@
+oauth, a BinX package
+Copyright 2026 Israel Pereira and the BinX contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+The code is the package's own. Some of its test data comes from others:
+
+tests/standards_test.bx quotes the examples of RFC 7636, 7662, 8628, 8693,
+9126 and 9207, Copyright (c) IETF Trust and the persons identified as the
+document authors, and tests/data/openid_core.txt the example key and ID tokens
+of OpenID Connect Core 1.0, Copyright (c) The OpenID Foundation.
+
+tests/data/discovery/ holds the public pages in which Google, Apple, GitLab,
+LinkedIn, Microsoft and Slack describe their sign-in services.

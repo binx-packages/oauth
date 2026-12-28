@@ -1,0 +1,171 @@
+/*
+  Asking for tokens: each kind of request, and reading the answer.
+*/
+
+import grants.{identity}
+import jsonvalue
+import jwt
+import requests.{addresses, calls, metadata}
+import oauth
+import signing.{id_token}
+
+// Sends a form to the provider with the proof of who this program is, and
+// gives an answer that isn't an error.
+fn post_as(c: oauth.Client, known: metadata.Known, address: String, fields: List[oauth.Field]) -> calls.Answer! {
+  let sent = send_as(c, known, address, fields)
+  calls.check(sent.answer, c.provider.name, sent.secrets)
+  sent.answer
+}
+
+type Sent {
+  answer: calls.Answer
+
+  #[Sensitive]
+  secrets: List[String]
+}
+
+// The names of the fields whose values are secrets.
+let SECRET_FIELDS = ["code", "code_verifier", "refresh_token", "token", "device_code", "assertion", "subject_token", "actor_token"]
+
+// `post_as`, for who looks at the error by themselves.
+fn send_as(c: oauth.Client, known: metadata.Known, address: String, fields: List[oauth.Field]) -> Sent! {
+  let proof = identity.prove(c, known.endpoints)
+  var all = fields
+  var secrets = proof.secrets
+  for f in proof.fields {
+    if not has(fields, f.name) {
+      all.push(f)
+    }
+  }
+  for f in fields {
+    if SECRET_FIELDS.contains(f.name) {
+      secrets.push(f.value)
+    }
+  }
+  Sent(calls.post(address, all, proof.headers, secrets, c.settings)?, secrets)
+}
+
+private fn has(fields: List[oauth.Field], name: String) -> Bool {
+  for f in fields {
+    if f.name == name {
+      return true
+    }
+  }
+  false
+}
+
+// ================================================================ the kinds of request
+
+fn for_code(c: oauth.Client, known: metadata.Known, code: String, verifier: String) -> oauth.Tokens! {
+  var fields = [
+    oauth.Field("grant_type", "authorization_code"),
+    oauth.Field("code", code),
+    oauth.Field("redirect_uri", c.redirect_uri)
+  ]
+  if c.provider.pkce {
+    fields.push(oauth.Field("code_verifier", verifier))
+  }
+  ask(c, known, with_resources(c, fields))
+}
+
+// One request for tokens, for the other kinds: `fields` has the grant_type.
+fn request(c: oauth.Client, fields: List[oauth.Field]) -> oauth.Tokens! {
+  let known = metadata.find(c.box, c.settings)
+  ask(c, known, fields)
+}
+
+fn with_resources(c: oauth.Client, fields: List[oauth.Field]) -> List[oauth.Field] {
+  var out = fields
+  for r in c.resources {
+    out.push(oauth.Field("resource", r))
+  }
+  out
+}
+
+fn with_scope(c: oauth.Client, fields: List[oauth.Field]) -> List[oauth.Field] {
+  var out = fields
+  if c.wanted.len() > 0 {
+    out.push(oauth.Field("scope", c.wanted.join(c.provider.separator)))
+  }
+  out
+}
+
+private fn ask(c: oauth.Client, known: metadata.Known, fields: List[oauth.Field]) -> oauth.Tokens! {
+  read(c, post_as(c, known, known.endpoints.token, fields)?)
+}
+
+/*
+  New tokens for old ones. The provider may give no new refresh token: the
+  old one is still good then. A new ID token must be about the same person.
+*/
+fn refresh(c: oauth.Client, old: oauth.Tokens) -> oauth.Tokens! {
+  if old.refresh_token == "" {
+    addresses.refuse("refresh_token", "there's no refresh token: the person must sign in again (ask for the scope offline_access, or what {c.provider.name} calls it)")?
+  }
+  let known = metadata.find(c.box, c.settings)
+  let fields = [oauth.Field("grant_type", "refresh_token"), oauth.Field("refresh_token", old.refresh_token)]
+  var new = ask(c, known, with_resources(c, fields))
+  if new.refresh_token == "" {
+    new.refresh_token = old.refresh_token
+  }
+  if new.scope == "" {
+    new.scope = old.scope
+  }
+  if new.id_token == "" {
+    new.id_token = old.id_token
+    return new
+  }
+  if c.provider.openid and old.id_token != "" {
+    var lasting = c
+    lasting.newest_sign_in = -1
+    let now = id_token.check(lasting, known, new.id_token, id_token.Expected(access_token: new.access_token))
+    let before = jwt.unverified(old.id_token)
+    if now.subject != before.subject or now.issuer != before.issuer {
+      addresses.refuse("subject", "the refreshed ID token is about somebody else")?
+    }
+  }
+  new
+}
+
+// ================================================================ reading the answer
+
+fn read(c: oauth.Client, answer: calls.Answer) -> oauth.Tokens! {
+  let body = answer.body
+  let access = calls.text_of(body, "access_token")
+  if access == "" {
+    addresses.no_answer("{c.provider.name} gave no access token")?
+  }
+  let kind = calls.text_of(body, "token_type") ?: "Bearer"
+  if kind.lower() != "bearer" and kind != "N_A" {
+    addresses.refuse("token_type", "{c.provider.name} gave a token of the kind {addresses.quoted(kind)}, and only Bearer is known here")?
+  }
+  oauth.Tokens(
+    access_token: access,
+    refresh_token: calls.text_of(body, "refresh_token"),
+    id_token: calls.text_of(body, "id_token"),
+    token_type: kind,
+    expires_at: expiry(body, oauth.now(c.settings)),
+    scope: scope_of(body),
+    issued_type: calls.text_of(body, "issued_token_type"),
+    raw: body.encode()
+  )
+}
+
+// Slack and others give the scopes with commas between.
+private fn scope_of(body: jsonvalue.Value) -> String {
+  calls.text_of(body, "scope").replace(",", " ")
+}
+
+// Ten years: a provider's number can't make the time overflow.
+let LONGEST_LIFE = 315_360_000
+
+// When the token ends, in seconds since 1970. Some send the seconds as
+// text; without any, or with 0, it's not known.
+private fn expiry(body: jsonvalue.Value, now: Int) -> Int? {
+  let said = body.get("expires_in") ?? jsonvalue.int(0)
+  let seconds = said.as_int() ?? (said.as_string() ?? "").to_int() ?? 0
+  if seconds < 1 {
+    return none
+  }
+  now + (seconds > LONGEST_LIFE ? LONGEST_LIFE : seconds)
+}

@@ -1,0 +1,16 @@
+/*
+  LinkedIn: https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider() -> oauth.Provider {
+  var p = openid.provider("https://www.linkedin.com/oauth")
+  p.name = "linkedin"
+  p.auth = "post"
+  // It takes PKCE only from phones' apps, and doesn't give the nonce back.
+  p.pkce = false
+  p.nonce_optional = true
+  p
+}

@@ -1,0 +1,13 @@
+/*
+  GitLab, theirs or a company's own:
+  https://docs.gitlab.com/integration/openid_connect_provider/
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider(address: String) -> oauth.Provider {
+  var p = openid.provider(address)
+  p.name = "gitlab"
+  p
+}

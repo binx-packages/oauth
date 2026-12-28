@@ -1,0 +1,13 @@
+/*
+  Okta: https://developer.okta.com/docs/reference/api/oidc/
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider(address: String) -> oauth.Provider {
+  var p = openid.provider(address.ends_with("/") ? address.slice(0, address.len() - 1) : address)
+  p.name = "okta"
+  p.token_audience = true
+  p
+}

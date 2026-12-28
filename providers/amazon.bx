@@ -1,0 +1,15 @@
+/*
+  Amazon Cognito: https://docs.aws.amazon.com/cognito/latest/developerguide/federation-endpoints.html
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider(pool: String) -> oauth.Provider {
+  // "ca-central-1_AbCdEf123": the region is in the pool's id.
+  let region = pool.split("_").first() ?? ""
+  var p = openid.provider("https://cognito-idp.{region}.amazonaws.com/{pool}")
+  p.name = "cognito"
+  p.logout_field = "logout_uri"
+  p
+}

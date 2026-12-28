@@ -1,0 +1,82 @@
+/*
+  Signing out, both ways: the program sends the visitor to the provider to
+  end the session there, and the provider tells the program that somebody
+  signed out elsewhere (OpenID Connect Back-Channel Logout 1.0).
+*/
+
+import http
+import requests.{addresses, calls, metadata}
+import oauth
+import signing.{id_token, start}
+import url
+
+fn address(c: oauth.Client, id_token: String, back_to: String) -> String! {
+  start.check(c)
+  addresses.check(back_to, "the address to come back to after signing out", c.settings)
+  let known = metadata.find(c.box, c.settings)
+  let page = known.endpoints.logout
+  if page == "" {
+    addresses.bad_setting("{c.provider.name} has no page to sign out: end your own session only")?
+  }
+  var fields = [oauth.Field("client_id", c.id), oauth.Field(c.provider.logout_field, back_to)]
+  if id_token != "" {
+    fields.push(oauth.Field("id_token_hint", id_token))
+  }
+  calls.with_fields(page, fields)
+}
+
+let EVENT = "http://schemas.openid.net/event/backchannel-logout"
+
+// Checks a logout token (Back-Channel Logout, 2.6).
+fn check(c: oauth.Client, text: String) -> oauth.LoggedOut! {
+  if not c.provider.openid {
+    addresses.bad_setting("{c.provider.name} doesn't speak OpenID Connect")?
+  }
+  let known = metadata.find(c.box, c.settings)
+  let guard = id_token.guard(c, known).max_size(c.settings.max_id_token).max_age(c.settings.logout_seconds)
+  let t = guard.typ("logout+jwt").typ("JWT").typ("").verify(text)
+  id_token.check_issuer(c, known, t)
+  id_token.check_audience(c, t)
+
+  // What makes it a logout token, and not an ID token sent here.
+  let is_logout = match t.claim("events") {
+    some(events) -> match events.get(EVENT) {
+      some(e) -> e.is_object()
+      none -> false
+    }
+    none -> false
+  }
+  if not is_logout {
+    addresses.refuse("not_logout", "the token isn't about signing out")?
+  }
+  match t.claim("nonce") {
+    some(_) -> addresses.refuse("not_logout", "the token has a nonce, which a logout token never has")?
+    none -> {}
+  }
+  let session = t.text("sid")
+  if t.subject == "" and session == "" {
+    addresses.refuse("subject", "the token doesn't say who signed out")?
+  }
+  if t.id == "" {
+    addresses.refuse("id", "the token has no name of its own (\"jti\")")?
+  }
+  oauth.LoggedOut(provider: c.provider.name, user_id: t.subject, session: session, token_id: t.id)
+}
+
+// The route the provider calls.
+fn answer(c: oauth.Client, req: http.Request, signed_out: fn(oauth.LoggedOut) -> !) -> http.Response {
+  let text = url.value_in(req.body, "logout_token").text() ?? ""
+  let who = check(c, text) catch e {
+    c.tell(e)
+    let code = match e.kind {
+      Unavailable -> 503
+      _ -> 400
+    }
+    return http.json({"error": "invalid_request"}).status(code).with_header("Cache-Control", "no-store")
+  }
+  signed_out(who) catch e {
+    c.tell(e)
+    return http.json({"error": "server_error"}).status(500).with_header("Cache-Control", "no-store")
+  }
+  http.text("").with_header("Cache-Control", "no-store")
+}

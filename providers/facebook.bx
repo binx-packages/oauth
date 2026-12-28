@@ -1,0 +1,42 @@
+/*
+  Facebook: https://developers.facebook.com/docs/facebook-login/guides/advanced/manual-flow
+*/
+
+import crypto
+import oauth
+import providers.{openid}
+
+let VERSION = "v23.0"
+
+fn provider(version: String) -> oauth.Provider {
+  oauth.Provider(
+    name: "facebook",
+    endpoints: oauth.Endpoints(
+      authorization: "https://www.facebook.com/{version}/dialog/oauth",
+      token: "https://graph.facebook.com/{version}/oauth/access_token",
+      userinfo: "https://graph.facebook.com/{version}/me"
+    ),
+    scopes: ["public_profile", "email"],
+    auth: "post",
+    profile: profile_of
+  )
+}
+
+/*
+  `appsecret_proof` shows that the program itself is asking: a token stolen
+  from it doesn't work without. Facebook doesn't say whether the email
+  address is verified, so it's only claimed.
+*/
+fn profile_of(v: oauth.Visit) -> oauth.User! {
+  let proof = crypto.hmac_sha256(v.client.secret.to_bytes(), v.tokens.access_token.to_bytes()).hex()
+  let fields = "id,name,email,picture.type(large)"
+  let me = v.get("{v.endpoints.userinfo}?fields={fields}&appsecret_proof={proof}")
+  let picture = me.path("picture.data.url") ?? me
+  oauth.User(
+    id: openid.id_text(me, "id"),
+    name: openid.text(me, "name"),
+    claimed_email: openid.text(me, "email"),
+    picture: openid.picture_of(picture.as_string() ?? ""),
+    raw: me.encode()
+  )
+}

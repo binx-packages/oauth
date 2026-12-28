@@ -1,0 +1,157 @@
+/*
+  Requests to a provider: forms sent, JSON read, and every way an answer can
+  be wrong. Nothing here follows a redirect: it would carry the program's
+  secret or a token to another address.
+*/
+
+import http
+import jsonvalue
+import requests.{addresses}
+import oauth
+import url
+
+// What a provider answered. `body` is an object, empty when it sent none.
+type Answer {
+  code: Int
+  body: jsonvalue.Value
+  text: String
+  content_type: String
+}
+
+fn client(settings: oauth.Settings) -> http.Pending {
+  let ask = (
+    http
+    .timeout(settings.timeout_ms)
+    .connect_timeout(settings.timeout_ms)
+    .max_size(settings.max_size)
+    .without_redirecting()
+    .accept_json()
+  )
+  settings.ca_file == "" ? ask : ask.with_ca(settings.ca_file)
+}
+
+// Sends a form. `secrets` are cut out of everything that is said about it.
+fn post(address: String, fields: List[oauth.Field], headers: Map[String, String], secrets: List[String], settings: oauth.Settings) -> Answer! {
+  let body = encoded(fields)
+  let sent: http.Response! = client(settings).with_headers(headers).with_body(body, "application/x-www-form-urlencoded").send("POST", address)
+  read(address, sent, secrets, settings)
+}
+
+// Sends JSON: only registering a program needs it.
+fn post_json(address: String, body: String, settings: oauth.Settings) -> Answer! {
+  let sent: http.Response! = client(settings).with_body(body, "application/json").send("POST", address)
+  read(address, sent, [], settings)
+}
+
+// Asks for a page, with an access token unless it's "".
+fn get(address: String, token: String, settings: oauth.Settings) -> Answer! {
+  let ask = token == "" ? client(settings) : client(settings).with_token(token)
+  let sent: http.Response! = ask.get(address)
+  read(address, sent, [token], settings)
+}
+
+private fn read(address: String, sent: http.Response!, secrets: List[String], settings: oauth.Settings) -> Answer! {
+  let answer = sent catch e {
+    return Unavailable("oauth: {addresses.shown(address)} gave no answer to use: {clean(e.message, secrets)}", {"reason": "provider"})
+  }
+  if answer.redirect() {
+    addresses.no_answer("{addresses.shown(address)} answered with a redirect, which isn't followed")?
+  }
+  if answer.server_error() or answer.code == 429 {
+    addresses.no_answer("{addresses.shown(address)} answered {answer.code}")?
+  }
+
+  let kind = (answer.content_type.lower().split(";").first() ?? "").trim()
+  if answer.body == "" or kind == "application/jwt" {
+    return Answer(answer.code, jsonvalue.empty_object(), answer.body, kind)
+  }
+  if kind == "application/x-www-form-urlencoded" or kind == "text/plain" and not looks_like_json(answer.body) {
+    return Answer(answer.code, from_form(address, answer.body, settings.max_fields)?, answer.body, kind)
+  }
+  let options = jsonvalue.Options(duplicates: "error", max_depth: settings.max_depth, max_size: settings.max_size)
+  let body = jsonvalue.parse_with(answer.body, options) catch e {
+    return Unavailable("oauth: {addresses.shown(address)} answered {answer.code} with something that isn't JSON: {clean(e.message, secrets)}", {"reason": "provider"})
+  }
+  Answer(answer.code, body, answer.body, kind)
+}
+
+private fn looks_like_json(text: String) -> Bool {
+  let t = text.trim()
+  t.starts_with("\{") or t.starts_with("[")
+}
+
+private fn from_form(address: String, text: String, most: Int) -> jsonvalue.Value! {
+  let pairs = url.pairs_in(text)
+  if pairs.len() > most {
+    addresses.no_answer("{addresses.shown(address)} answered with {pairs.len()} fields")?
+  }
+  var o = jsonvalue.empty_object()
+  for p in pairs {
+    if o.has(p.name) {
+      addresses.no_answer("{addresses.shown(address)} answered with the same field twice")?
+    }
+    o = o.with(p.name, jsonvalue.string(p.value))
+  }
+  o
+}
+
+/*
+  Stops at an answer that says it went wrong. Some providers say it with a
+  200, so the `error` in the answer counts, not only its number.
+*/
+fn check(answer: Answer, who: String, secrets: List[String]) -> ! {
+  let problem = answer.body.get("error") ?? jsonvalue.string("")
+  var code = problem.as_string() ?? text_of(problem, "type")
+  if code == "" and (problem.is_object() or answer.code >= 400) {
+    code = "http_{answer.code}"
+  }
+  if code == "" and answer.code >= 200 and answer.code < 300 {
+    return
+  }
+
+  var why = text_of(answer.body, "error_description")
+  if why == "" {
+    why = text_of(problem, "message")
+  }
+  let told = if why == "" { "" } else { ": {addresses.quoted(clean(why, secrets))}" }
+  let message = "oauth: {who} refused: {addresses.quoted(clean(code, secrets))}{told}"
+  let fields = {"reason": "refused", "error": clean(code, secrets)}
+  if code == "temporarily_unavailable" or code == "server_error" {
+    return Unavailable(message, {"reason": "provider", "error": code})
+  }
+  return Unauthorized(message, fields)
+}
+
+// A text of an object, "" when it's missing or something else.
+fn text_of(tree: jsonvalue.Value, name: String) -> String {
+  (tree.get(name) ?? jsonvalue.string("")).as_string() ?? ""
+}
+
+/*
+  `text` without these secrets. A provider can put the code or the token it
+  was sent in its error, and errors go to logs.
+*/
+fn clean(text: String, secrets: List[String]) -> String {
+  var out = text
+  for s in secrets {
+    if s != "" {
+      out = out.replace(s, "[hidden]").replace(url.encode(s), "[hidden]")
+    }
+  }
+  out
+}
+
+// ================================================================ forms
+
+fn encoded(fields: List[oauth.Field]) -> String {
+  var parts: List[String] = []
+  for f in fields {
+    parts.push("{url.encode(f.name)}={url.encode(f.value)}")
+  }
+  parts.join("&")
+}
+
+// An address with these fields after its own.
+fn with_fields(address: String, fields: List[oauth.Field]) -> String {
+  "{address}{address.contains("?") ? "&" : "?"}{encoded(fields)}"
+}

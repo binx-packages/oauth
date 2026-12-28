@@ -1,0 +1,38 @@
+/*
+  X: https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code
+*/
+
+import oauth
+import providers.{openid}
+
+fn provider() -> oauth.Provider {
+  oauth.Provider(
+    name: "x",
+    endpoints: oauth.Endpoints(
+      authorization: "https://x.com/i/oauth2/authorize",
+      token: "https://api.x.com/2/oauth2/token",
+      revocation: "https://api.x.com/2/oauth2/revoke",
+      userinfo: "https://api.x.com/2/users/me"
+    ),
+    scopes: ["users.read", "tweet.read", "users.email"],
+    auth: "basic",
+    profile: profile_of
+  )
+}
+
+// `confirmed_email` is only there when it's verified, and when the app may
+// ask for it.
+fn profile_of(v: oauth.Visit) -> oauth.User! {
+  let page = v.get("{v.endpoints.userinfo}?user.fields=profile_image_url,confirmed_email")
+  let me = page.get("data") ?? page
+  let email = openid.text(me, "confirmed_email")
+  oauth.User(
+    id: openid.id_text(me, "id"),
+    name: openid.text(me, "name"),
+    nickname: openid.text(me, "username"),
+    email: email,
+    claimed_email: email,
+    picture: openid.picture_of(openid.text(me, "profile_image_url")),
+    raw: me.encode()
+  )
+}
