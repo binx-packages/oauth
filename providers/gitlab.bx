@@ -9,5 +9,6 @@ import providers.{openid}
 fn provider(address: String) -> oauth.Provider {
   var p = openid.provider(address)
   p.name = "gitlab"
+  p.offline = oauth.AlwaysGiven
   p
 }

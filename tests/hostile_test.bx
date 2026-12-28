@@ -77,7 +77,7 @@ private fn dice(turn: String) -> Dice {
 }
 
 fn test_answers_and_cookies_made_of_junk() -> ! {
-  let c = oauth.github("id", "", "https://shop.example/back").key(sso.APP_KEY)
+  let c = oauth.github(oauth.App(id: "id", secret: "", back: "https://shop.example/back")).key(sso.APP_KEY)
   // Whatever gets as far as the provider is refused there.
   http.fake({"github.com/*": http.json({"error": "bad_verification_code"})})
   let b = c.begin("/", "")

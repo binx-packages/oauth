@@ -63,12 +63,15 @@ fn test_everything_the_provider_can_be_asked() -> ! {
   let c = (
     s
     .client()
-    .scope("phone")
-    .scope("email")
-    .with("prompt", "login")
-    .with("prompt", "select_account")
-    .with("login_hint", "ana@example.com")
-    .with("prompt", "select_account")
+    .scope(oauth.Phone)
+    .scope(oauth.Email)
+    .with("theme", "light")
+    .with("ui_locales", "fr-CA")
+    .with("theme", "dark")
+    .prompt(oauth.ChooseAccount)
+    .prompt(oauth.ChooseAccount)
+    .prompt(oauth.AskConsent)
+    .hint("ana@example.com")
     .resource("https://api.shop.example")
     .resource("https://mail.shop.example")
     .max_age(3600)
@@ -76,7 +79,10 @@ fn test_everything_the_provider_can_be_asked() -> ! {
   let to = c.begin("/", "")?.address
   let u = url.parse(to)
   assert_eq(u.query("scope").text(), "openid profile email phone")
-  assert_eq(u.query("prompt").list(), ["select_account"])
+  assert_eq(u.query("theme").list(), ["dark"])
+  assert_eq(u.query("ui_locales").text(), "fr-CA")
+  assert_eq(u.query("prompt").list(), ["select_account consent"])
+  assert_eq(u.query("login_hint").text(), "ana@example.com")
   assert_eq(u.query("resource").list(), ["https://api.shop.example", "https://mail.shop.example"])
   assert_eq(u.query("max_age").text(), "3600")
 
@@ -97,13 +103,13 @@ private fn cookie_of(c: oauth.Client) -> String! {
 
 fn test_the_cookie_is_locked() -> ! {
   // On the internet: only over HTTPS, only for this host, not for scripts.
-  let google = oauth.github("id", "", "https://shop.example/back").key(sso.APP_KEY)
+  let google = oauth.github(oauth.App(id: "id", secret: "", back: "https://shop.example/back")).key(sso.APP_KEY)
   let there = cookie_of(google)
   assert(there.starts_with("__Host-oauth_github="))
   sso.has(there, "; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax")
 
   // On this computer, without HTTPS.
-  let here = cookie_of(oauth.github("id", "", "http://localhost:8080/back").key(sso.APP_KEY))
+  let here = cookie_of(oauth.github(oauth.App(id: "id", secret: "", back: "http://localhost:8080/back")).key(sso.APP_KEY))
   assert(here.starts_with("oauth_github="))
   assert(not here.contains("Secure"))
 
@@ -113,7 +119,7 @@ fn test_the_cookie_is_locked() -> ! {
 }
 
 fn test_nobody_can_read_or_change_the_cookie() -> ! {
-  let c = oauth.github("id", "", "https://shop.example/back").key(sso.APP_KEY)
+  let c = oauth.github(oauth.App(id: "id", secret: "", back: "https://shop.example/back")).key(sso.APP_KEY)
   let b = c.begin("/orders", "secret-note")
   let state = url.parse(b.address)?.query("state").text() ?? ""
   assert(not b.saved.contains(state))
@@ -131,7 +137,7 @@ fn test_the_key_can_change() -> ! {
   let old = "for-tests-only-the-key-of-last-year-0123456789"
   let s = sso.start(26502)
   let before = s.client()
-  let last_year = oauth.openid(s.url(""), sso.ID, sso.CLIENT_SECRET, sso.BACK).named("sso").key(old)
+  let last_year = oauth.openid(s.url(""), oauth.App(id: sso.ID, secret: sso.CLIENT_SECRET, back: sso.BACK)).named("sso").key(old)
   let trip = sso.leave(routes(last_year))
 
   assert_eq(trip.come_back(routes(before)).code, 401)
@@ -139,7 +145,7 @@ fn test_the_key_can_change() -> ! {
 }
 
 fn test_a_key_is_needed_and_a_good_one() {
-  let c = oauth.github("id", "", "https://shop.example/back")
+  let c = oauth.github(oauth.App(id: "id", secret: "", back: "https://shop.example/back"))
   sso.has(problem(c), "settings: oauth: say what protects the cookie")
   sso.has(problem(c.key("short")), "settings: oauth: the key has 5 characters")
   assert_eq(problem(c.key(oauth.new_key())), "")
@@ -164,7 +170,7 @@ private fn problem(c: oauth.Client) -> String {
 }
 
 fn test_a_note_too_long_for_a_cookie() {
-  let c = oauth.github("id", "", "https://shop.example/back").key(sso.APP_KEY)
+  let c = oauth.github(oauth.App(id: "id", secret: "", back: "https://shop.example/back")).key(sso.APP_KEY)
   match c.start("/", "x".repeat(4000)) {
     ok(_) -> assert(false)
     err(e) -> sso.has(e.message, "don't fit in a cookie")
@@ -239,7 +245,7 @@ fn test_visitors_are_not_told_why() -> ! {
 }
 
 fn test_a_provider_that_is_down_at_first() -> ! {
-  let c = oauth.openid("http://127.0.0.1:26598", "id", "", sso.BACK).key(sso.APP_KEY)
+  let c = oauth.openid("http://127.0.0.1:26598", oauth.App(id: "id", secret: "", back: sso.BACK)).key(sso.APP_KEY)
   let app = routes(c)
   assert_eq(app.answer(http.incoming("GET", "/auth/sso")).code, 503)
 
@@ -251,7 +257,7 @@ fn test_a_provider_that_is_down_at_first() -> ! {
 
 fn test_several_providers_behind_two_routes() -> ! {
   let s = sso.start(26505)
-  let github = oauth.github("id", "", "http://localhost:8080/auth/github/callback").key(sso.APP_KEY)
+  let github = oauth.github(oauth.App(id: "id", secret: "", back: "http://localhost:8080/auth/github/callback")).key(sso.APP_KEY)
   let social = oauth.any([s.client(), github])
   assert_eq(social.names(), ["sso", "github"])
   let app = http.routes().get('/auth/{provider}', social.redirect).get('/auth/{provider}/callback', social.callback(signed_in))
@@ -271,8 +277,8 @@ private fn refused(r: oauth.Providers!) -> String {
 }
 
 fn test_providers_need_their_own_name_and_address() {
-  let a = oauth.github("id", "", "https://shop.example/a")
-  let b = oauth.github("id", "", "https://shop.example/b")
+  let a = oauth.github(oauth.App(id: "id", secret: "", back: "https://shop.example/a"))
+  let b = oauth.github(oauth.App(id: "id", secret: "", back: "https://shop.example/b"))
   sso.has(refused(oauth.any([a, b])), "two providers are called github")
   sso.has(refused(oauth.any([a, a.named("other")])), "come back to the same address")
   assert_eq(refused(oauth.any([a, b.named("other")])), "taken")
@@ -281,9 +287,9 @@ fn test_providers_need_their_own_name_and_address() {
 // ================================================================ the fake, for other programs' tests
 
 fn test_the_fake() -> ! {
-  let c = oauth.google("id", "", "http://localhost:8080/auth/sso/callback").key(sso.APP_KEY)
+  let c = oauth.google(oauth.App(id: "id", secret: "", back: "http://localhost:8080/auth/sso/callback")).key(sso.APP_KEY)
   let app = routes(c)
-  oauth.fake("google", oauth.User(id: "7", name: "Ana Tremblay", email: "ana@example.com"))
+  oauth.fake(oauth.Google, oauth.User(id: "7", name: "Ana Tremblay", email: "ana@example.com"))
   let res = oauth.visit(app, "/auth/sso?next=/orders")
   assert_eq(res.body, "google:7 Ana Tremblay <ana@example.com> /orders")
 
@@ -292,11 +298,11 @@ fn test_the_fake() -> ! {
   let back = (begun.header_of("Location") ?? "").replace("http://localhost:8080", "")
   assert_eq(app.answer(http.incoming("GET", back)).code, 401)
 
-  oauth.fake_failure("google", "access_denied")
+  oauth.fake_failure(oauth.Google, oauth.AccessDenied)
   assert_eq(oauth.visit(app, "/auth/sso").code, 401)
-  oauth.fake_failure("google", "server_error")
+  oauth.fake_failure(oauth.Google, oauth.ServerError)
   assert_eq(oauth.visit(app, "/auth/sso").code, 401)
-  oauth.stop_faking("google")
+  oauth.stop_faking(oauth.Google)
 
   // A page that goes nowhere is given as it is.
   assert_eq(oauth.visit(app, "/nothing").code, 404)
@@ -320,7 +326,7 @@ fn test_what_a_user_is() -> ! {
   assert_eq(u.picture, "https://sso.example/ana.png")
   let raw: Raw = u.read()
   assert_eq(raw.name, "Ana Tremblay")
-  assert(u.tokens.has_scope("email"))
+  assert(u.tokens.has_scope(oauth.Email))
   assert(not u.tokens.expired())
 
   // Logs don't show the tokens.
@@ -343,7 +349,7 @@ fn test_what_a_user_is() -> ! {
 
 fn test_tokens_only() -> ! {
   let s = sso.start(26507)
-  let c = s.client().tokens_only().scopes(["orders"])
+  let c = s.client().tokens_only().scopes([oauth.OwnScope("orders")])
   let trip = sso.leave(routes(c))
   let u = c.finish(trip.cookie.replace("oauth_sso=", ""), trip.answer)
   assert_eq(u.id, "")
@@ -358,7 +364,7 @@ fn test_tokens_only() -> ! {
 
 fn test_a_server_without_openid() -> ! {
   let s = sso.start(26508)
-  let c = oauth.server(s.url(""), sso.ID, sso.CLIENT_SECRET, sso.BACK).key(sso.APP_KEY)
+  let c = oauth.server(s.url(""), oauth.App(id: sso.ID, secret: sso.CLIENT_SECRET, back: sso.BACK)).key(sso.APP_KEY)
   let trip = sso.leave(http.routes().get("/auth/sso", c.redirect))
   assert_eq(s.seen("/.well-known/oauth-authorization-server").len(), 1)
   assert(c.finish(trip.cookie.replace("oauth_127.0.0.1=", ""), trip.answer)?.tokens.access_token.starts_with("access-"))
@@ -378,7 +384,7 @@ fn test_a_pushed_request() -> ! {
   assert((sent.header("Authorization") ?? "").starts_with("Basic "))
 
   // The name is in the request already: it's sent once.
-  sso.has(c.auth("post").begin("/", "")?.address, "request_uri")
+  sso.has(c.auth(oauth.Post).begin("/", "")?.address, "request_uri")
   assert_eq(s.last("/par").form("client_id").list(), ["shop"])
 
   s.put("/par", sso.Page(code: 201, body: "\{\}"))

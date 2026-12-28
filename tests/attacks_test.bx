@@ -20,7 +20,7 @@ private fn routes(c: oauth.Client) -> http.Routes {
 
 // The reason the program refuses this trip with.
 private fn reason(c: oauth.Client, t: sso.Trip) -> String {
-  let name = c.redirect_uri == sso.BACK ? "oauth_{c.provider.name}=" : "__Host-oauth_{c.provider.name}="
+  let name = c.app.back == sso.BACK ? "oauth_{c.provider.name}=" : "__Host-oauth_{c.provider.name}="
   let r = sso.why(c.finish(t.cookie.replace(name, ""), t.answer))
   r.split(":").first() ?? ""
 }
@@ -50,8 +50,8 @@ fn test_4_1_a_changed_return_address() -> ! {
   let s = sso.start(26521)
   let c = s.client()
   let t = sso.leave(routes(c))
-  let moved = oauth.openid(s.url(""), sso.ID, sso.CLIENT_SECRET, "http://localhost:8080/auth/other").named("sso").key(sso.APP_KEY)
-  assert_eq(reason(moved, sso.Trip(t.asked, t.answer, t.cookie.replace("oauth_sso=", ""), t.begun)), "provider")
+  let moved = oauth.openid(s.url(""), oauth.App(id: sso.ID, secret: sso.CLIENT_SECRET, back: "http://localhost:8080/auth/other")).named("sso").key(sso.APP_KEY)
+  assert_eq(reason(moved, sso.Trip(t.asked, t.answer, t.cookie.replace("oauth_sso=", ""), t.begun)), "other_provider")
 }
 
 // ================================================================ 4.2 and 4.3: addresses that leak
@@ -116,7 +116,7 @@ fn test_4_4_each_sign_in_belongs_to_one_provider() -> ! {
   let a = honest.client()
   let b = evil.client()
   let t = sso.leave(routes(b))
-  assert_eq(reason(a, t), "provider")
+  assert_eq(reason(a, t), "other_provider")
 
   // The same address for signing in, and another one for the code: it's
   // another provider.
@@ -124,12 +124,12 @@ fn test_4_4_each_sign_in_belongs_to_one_provider() -> ! {
   let trap = oauth.Endpoints(authorization: honest.url("/authorize"), token: evil.url("/token"))
   let x = by_hand(real)
   let y = by_hand(trap)
-  assert_eq(reason(x, sso.leave(routes(y))?), "provider")
+  assert_eq(reason(x, sso.leave(routes(y))?), "other_provider")
 }
 
 private fn by_hand(e: oauth.Endpoints) -> oauth.Client {
   let p = oauth.Provider(name: "sso", endpoints: e, profile: fn(_v) -> oauth.User! { oauth.User(id: "1") })
-  oauth.custom(p, sso.ID, sso.CLIENT_SECRET, sso.BACK).key(sso.APP_KEY)
+  oauth.custom(p, oauth.App(id: sso.ID, secret: sso.CLIENT_SECRET, back: sso.BACK)).key(sso.APP_KEY)
 }
 
 // ================================================================ 4.5: a stolen code
@@ -232,7 +232,7 @@ fn test_4_8_pkce_is_always_asked_and_never_plain() -> ! {
   assert_eq(t.asked.query("code_challenge_method").text(), "S256")
 
   // The program can't turn it off by mistake, nor any other protection.
-  for name in ["code_challenge", "code_challenge_method", "state", "nonce", "redirect_uri", "response_type", "request_uri"] {
+  for name in ["code_challenge", "code_challenge_method", "state", "nonce", "redirect_uri", "response_type", "request_uri", "prompt", "login_hint", "hd"] {
     match c.with(name, "x").begin("/", "") {
       ok(_) -> assert_eq(name, "refused")
       err(e) -> sso.has(e.message, "{name} can't be set with .with()")

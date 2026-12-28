@@ -19,22 +19,22 @@ import url
 fn finish(c: oauth.Client, saved: String, answer: String) -> oauth.User! {
   start.check(c)
   if answer.len() > c.settings.max_answer {
-    addresses.refuse("too_large", "the answer has {answer.len()} bytes, more than {c.settings.max_answer}")?
+    addresses.refuse(oauth.TooLarge, "the answer has {answer.len()} bytes, more than {c.settings.max_answer}")?
   }
   let state = only(answer, "state")
   if state == "" {
-    addresses.refuse("state", "the answer has no state: this program didn't ask for it")?
+    addresses.refuse(oauth.WrongState, "the answer has no state: this program didn't ask for it")?
   }
   let p = pending.load(c, saved)
   if not crypto.equal(p.state.to_bytes(), state.to_bytes()) {
-    addresses.refuse("state", "the state isn't this browser's: the answer is for another sign-in, or somebody forged it")?
+    addresses.refuse(oauth.WrongState, "the state isn't this browser's: the answer is for another sign-in, or somebody forged it")?
   }
   if p.client != start.identity(c) {
-    addresses.refuse("provider", "the sign-in was begun with another provider or another client than {c.provider.name}")?
+    addresses.refuse(oauth.OtherProvider, "the sign-in was begun with another provider or another client than {c.provider.name}")?
   }
   let age = oauth.now(c.settings) - p.made_at
   if age > c.settings.sign_in_seconds or age < 0 - c.settings.leeway_seconds {
-    addresses.refuse("too_late", "the sign-in was begun {age} seconds ago, more than {c.settings.sign_in_seconds}")?
+    addresses.refuse(oauth.TooLate, "the sign-in was begun {age} seconds ago, more than {c.settings.sign_in_seconds}")?
   }
 
   match pretend.answer_for(c.provider.name) {
@@ -46,7 +46,7 @@ fn finish(c: oauth.Client, saved: String, answer: String) -> oauth.User! {
   check_error(c, answer)
   let code = only(answer, "code")
   if code == "" {
-    addresses.refuse("code", "the answer has no code")?
+    addresses.refuse(oauth.NoCode, "the answer has no code")?
   }
 
   let got = tokens.for_code(c, known, code, p.verifier)
@@ -77,7 +77,7 @@ private fn with_trip(from: oauth.User, c: oauth.Client, p: pending.Pending) -> o
 fn only(answer: String, name: String) -> String! {
   let all = url.value_in(answer, name).list()
   if all.len() > 1 {
-    addresses.refuse("twice", "the answer has {name} more than once")?
+    addresses.refuse(oauth.SentTwice, "the answer has {name} more than once")?
   }
   all.first() ?? ""
 }
@@ -90,7 +90,7 @@ private fn check_issuer(c: oauth.Client, known: metadata.Known, said: String) ->
   let e = known.endpoints
   if said == "" {
     if e.says_issuer {
-      addresses.refuse("issuer", "the answer doesn't say who it's from, and {c.provider.name} always does")?
+      addresses.refuse(oauth.WrongIssuer, "the answer doesn't say who it's from, and {c.provider.name} always does")?
     }
     return
   }
@@ -101,7 +101,7 @@ private fn check_issuer(c: oauth.Client, known: metadata.Known, said: String) ->
     none -> false
   }
   if e.issuer != "" and not varies and said != e.issuer {
-    addresses.refuse("issuer", "the answer is from {addresses.quoted(said)}, not from {e.issuer}")?
+    addresses.refuse(oauth.WrongIssuer, "the answer is from {addresses.quoted(said)}, not from {e.issuer}")?
   }
 }
 
@@ -112,15 +112,15 @@ private fn check_error(c: oauth.Client, answer: String) -> ! {
   }
   let why = only(answer, "error_description")
   let told = if why == "" { "" } else { ": {addresses.quoted(why)}" }
-  let reason = if code == "access_denied" or code == "user_cancelled_login" or code == "user_cancelled_authorize" { "denied" } else { "refused" }
-  return Unauthorized("oauth: {c.provider.name} answered {addresses.quoted(code)}{told}", {"reason": reason, "error": code})
+  let reason = if code == "access_denied" or code == "user_cancelled_login" or code == "user_cancelled_authorize" { oauth.Denied } else { oauth.Refused }
+  return Unauthorized("oauth: {c.provider.name} answered {addresses.quoted(code)}{told}", {"reason": reason.text(), "error": code})
 }
 
 // What the ID token says, checked; an empty object when none was asked for.
 private fn identify(c: oauth.Client, known: metadata.Known, got: oauth.Tokens, p: pending.Pending) -> jsonvalue.Value! {
   if got.id_token == "" {
     if start.asks_identity(c) {
-      addresses.refuse("id_token", "{c.provider.name} gave no ID token, which says who signed in")?
+      addresses.refuse(oauth.NoIdToken, "{c.provider.name} gave no ID token, which says who signed in")?
     }
     return jsonvalue.empty_object()
   }

@@ -69,12 +69,12 @@ fn test_each_claim_that_is_wrong() -> ! {
 
 fn test_a_nonce_that_may_be_missing() -> ! {
   let s = sso.start(26541)
-  var p = oauth.linkedin("", "", "").provider
+  var p = oauth.linkedin(oauth.App(id: "", secret: "", back: "")).provider
   p.name = "sso"
   p.issuer = s.url("")
-  p.auth = ""
+  p.auth = none
   p.pkce = true
-  let c = oauth.custom(p, sso.ID, sso.CLIENT_SECRET, sso.BACK).key(sso.APP_KEY)
+  let c = oauth.custom(p, oauth.App(id: sso.ID, secret: sso.CLIENT_SECRET, back: sso.BACK)).key(sso.APP_KEY)
   sso.has(with_claim(s, c, "nonce", "-")?, "in: ")
   sso.has(with_claim(s, c, "nonce", "\"x\"")?, "nonce: ")
 }
@@ -192,7 +192,7 @@ fn test_a_token_from_an_app() -> ! {
   let next_year = c.with_settings(oauth.Settings(clock: time.now().unix() + 31_536_000))
   sso.has(sso.why(next_year.user_of(text, "n-1")), "expired: ")
 
-  sso.has(sso.why(oauth.github("id", "", sso.BACK).user_of(text, "")), "settings: oauth: github gives no ID tokens")
+  sso.has(sso.why(oauth.github(oauth.App(id: "id", secret: "", back: sso.BACK)).user_of(text, "")), "settings: oauth: github gives no ID tokens")
 }
 
 // ================================================================ the profile

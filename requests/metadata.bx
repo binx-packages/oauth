@@ -29,7 +29,7 @@ enum Ask {
 fn find(box: Channel[Ask], settings: oauth.Settings) -> Known! {
   let reply: Channel[Known!] = channel()
   box.send(Find(settings, reply))
-  let late: Known! = Unavailable("oauth: the provider's addresses didn't come in time", {"reason": "provider"})
+  let late: Known! = Unavailable("oauth: the provider's addresses didn't come in time", {"reason": oauth.ProviderDown.text()})
   reply.receive_within(settings.timeout_ms + 2000).value() ?? late
 }
 
@@ -92,7 +92,7 @@ fn keep(provider: oauth.Provider, box: Channel[Ask]) {
 private fn trouble(problem: Error?) -> Known! {
   match problem {
     some(e) -> return e
-    none -> Unavailable("oauth: too many requests wait for the provider's addresses", {"reason": "provider"})
+    none -> Unavailable("oauth: too many requests wait for the provider's addresses", {"reason": oauth.ProviderDown.text()})
   }
 }
 

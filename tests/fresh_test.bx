@@ -81,7 +81,7 @@ fn test_two_hundred_processes_and_one_renewal() -> ! {
 
 fn test_the_programs_own_token() -> ! {
   let s = sso.start(26581)
-  let f = s.client().scopes(["orders"]).own_fresh()
+  let f = s.client().scopes([oauth.OwnScope("orders")]).own_fresh()
   assert_eq(s.seen("/token").len(), 0)
   let first = f.token()
   assert_eq(f.token()?, first)

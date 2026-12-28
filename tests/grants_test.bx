@@ -23,7 +23,7 @@ private fn problem(r: oauth.Tokens!) -> String {
 
 fn test_ways_to_prove_who_it_is() -> ! {
   let s = sso.start(26560)
-  let c = s.client().scopes(["orders"])
+  let c = s.client().scopes([oauth.OwnScope("orders")])
 
   // `basic` when the provider says nothing.
   sso.has(problem(c.own_tokens()), "got access-")
@@ -33,25 +33,28 @@ fn test_ways_to_prove_who_it_is() -> ! {
   assert_eq(basic.form("grant_type").text(), "client_credentials")
   assert_eq(basic.form("scope").text(), "orders")
 
-  sso.has(problem(c.auth("post").own_tokens()), "got access-")
+  // With nobody signed in, a refresh token isn't asked for.
+  sso.has(problem(c.offline().own_tokens()), "got access-")
+  assert_eq(s.last("/token").form("scope").text(), "orders")
+
+  sso.has(problem(c.auth(oauth.Post).own_tokens()), "got access-")
   let post = s.last("/token")
   assert_eq(post.form("client_secret").text(), sso.CLIENT_SECRET)
   assert_eq(post.form("client_id").text(), sso.ID)
   assert_eq(post.header("Authorization"), none)
 
   // A wrong secret.
-  let wrong = oauth.openid(s.url(""), sso.ID, "not-it", sso.BACK)
+  let wrong = oauth.openid(s.url(""), oauth.App(id: sso.ID, secret: "not-it", back: sso.BACK))
   sso.has(problem(wrong.own_tokens()), "refused: oauth: 127.0.0.1 refused: \"invalid_client\"")
 
   // Without a secret: only the name.
   s.set("trusting", "yes")
-  let public = oauth.openid(s.url(""), sso.ID, "", sso.BACK)
+  let public = oauth.openid(s.url(""), oauth.App(id: sso.ID, secret: "", back: sso.BACK))
   sso.has(problem(public.own_tokens()), "got ")
   assert_eq(s.last("/token").form("client_id").text(), sso.ID)
   assert_eq(s.last("/token").header("Authorization"), none)
 
-  sso.has(problem(c.auth("magic").own_tokens()), "settings: oauth: \"magic\" isn't a way")
-  sso.has(problem(c.auth("private_key_jwt").own_tokens()), "settings: oauth: private_key_jwt needs a key")
+  sso.has(problem(c.auth(oauth.KeyJwt).own_tokens()), "settings: oauth: KeyJwt needs a key")
 }
 
 // What the provider's page offers decides.
@@ -94,12 +97,12 @@ fn test_a_signed_proof() -> ! {
   assert_eq(jwt.unverified(s.last("/token").form("client_assertion").text() ?? "")?.audience, ["https://sso.example/token"])
   var p = c.provider
   p.token_audience = true
-  let okta = oauth.custom(p, sso.ID, "", sso.BACK).sign_with(key)
+  let okta = oauth.custom(p, oauth.App(id: sso.ID, secret: "", back: sso.BACK)).sign_with(key)
   sso.has(problem(okta.own_tokens()), "got ")
   assert_eq(jwt.unverified(s.last("/token").form("client_assertion").text() ?? "")?.audience, [s.url("/token")])
 
   // With the secret as the key.
-  sso.has(problem(s.client().auth("client_secret_jwt").own_tokens()), "got ")
+  sso.has(problem(s.client().auth(oauth.SecretJwt).own_tokens()), "got ")
   let shared = s.last("/token").form("client_assertion").text() ?? ""
   assert_eq(jwt.guard(jwt.hs256(sso.CLIENT_SECRET)?).audience(s.url("")).verify(shared)?.subject, sso.ID)
 }
@@ -107,7 +110,7 @@ fn test_a_signed_proof() -> ! {
 fn test_a_secret_with_odd_letters() -> ! {
   let s = sso.start(26563)
   s.set("trusting", "yes")
-  let odd = oauth.openid(s.url(""), "a:b", "p%:é", sso.BACK)
+  let odd = oauth.openid(s.url(""), oauth.App(id: "a:b", secret: "p%:é", back: sso.BACK))
   sso.has(problem(odd.own_tokens()), "got ")
   assert_eq(s.last("/token").header("Authorization"), "Basic {base64.encode("a%3Ab:p%25%3A%C3%A9".to_bytes())}")
 }
@@ -215,7 +218,7 @@ fn test_sealed_tokens() -> ! {
   }
 
   // A sign-in's cookie isn't taken for tokens, though the key is the same.
-  let c = oauth.github("id", "", sso.BACK).key(sso.APP_KEY)
+  let c = oauth.github(oauth.App(id: "id", secret: "", back: sso.BACK)).key(sso.APP_KEY)
   match oauth.unsealed(c.begin("/", "")?.saved, sso.APP_KEY) {
     ok(_) -> assert(false)
     err(e) -> assert_eq(e.fields["reason"] ?? "", "sealed")
@@ -226,7 +229,7 @@ fn test_sealed_tokens() -> ! {
 
 fn test_a_signed_text_for_tokens() -> ! {
   let s = sso.start(26567)
-  sso.has(problem(s.client().scopes(["mail"]).tokens_for("signed-text")), "got ")
+  sso.has(problem(s.client().scopes([oauth.OwnScope("mail")]).tokens_for("signed-text")), "got ")
   let sent = s.last("/token")
   assert_eq(sent.form("grant_type").text(), "urn:ietf:params:oauth:grant-type:jwt-bearer")
   assert_eq(sent.form("assertion").text(), "signed-text")
@@ -238,7 +241,7 @@ fn test_an_exchange() -> ! {
   let c = s.client().resource("https://api.shop.example")
   s.set("token:issued_token_type", "\"urn:ietf:params:oauth:token-type:jwt\"")
   s.set("token:token_type", "\"N_A\"")
-  let t = c.exchange(oauth.Exchange(token: "hers", actor: "mine", wanted_kind: "jwt", audience: "stock", scope: "read"))
+  let t = c.exchange(oauth.Exchange(token: "hers", actor: "mine", wanted_kind: oauth.Jwt, audience: "stock", scopes: [oauth.OwnScope("read")]))
   assert_eq(t.issued_type, "urn:ietf:params:oauth:token-type:jwt")
   let sent = s.last("/token")
   assert_eq(sent.form("grant_type").text(), "urn:ietf:params:oauth:grant-type:token-exchange")
@@ -251,7 +254,7 @@ fn test_an_exchange() -> ! {
   assert_eq(sent.form("scope").text(), "read")
   assert_eq(sent.form("resource").text(), "https://api.shop.example")
 
-  sso.has(problem(c.exchange(oauth.Exchange(token: "hers", kind: "urn:x:own"))), "got ")
+  sso.has(problem(c.exchange(oauth.Exchange(token: "hers", kind: oauth.OwnKind("urn:x:own")))), "got ")
   assert_eq(s.last("/token").form("subject_token_type").text(), "urn:x:own")
   sso.has(problem(c.exchange(oauth.Exchange(token: ""))), "settings: ")
 }
@@ -276,7 +279,7 @@ fn test_taking_a_token_back() -> ! {
   assert_eq(s.last("/revoke").form("token_type_hint").text(), "access_token")
   s.put("/revoke", sso.Page(code: 400, body: "\{\"error\":\"unsupported_token_type\"\}"))
   sso.has(said(c.revoke(oauth.Tokens(access_token: "a"))), "refused: ")
-  sso.has(said(oauth.github("id", "", sso.BACK).revoke(oauth.Tokens())), "settings: ")
+  sso.has(said(oauth.github(oauth.App(id: "id", secret: "", back: sso.BACK)).revoke(oauth.Tokens())), "settings: ")
 }
 
 fn test_what_a_token_is() -> ! {
@@ -298,7 +301,7 @@ fn test_what_a_token_is() -> ! {
     s.put("/introspect", sso.Page(body: body))
     assert_eq(c.introspect("a-token")?, oauth.Introspection())
   }
-  match oauth.github("id", "", sso.BACK).introspect("a") {
+  match oauth.github(oauth.App(id: "id", secret: "", back: sso.BACK)).introspect("a") {
     ok(_) -> assert(false)
     err(e) -> assert_eq(e.fields["reason"] ?? "", "settings")
   }
@@ -362,7 +365,7 @@ fn test_devices_that_do_not_work() -> ! {
   sso.has(device_problem(s.client()), "sso gave no code for the device")
   s.put("/device", sso.Page(body: "\{\"user_code\":\"A\",\"device_code\":\"b\",\"verification_url\":\"https://g.example\",\"interval\":-5\}"))
   assert_eq(device_problem(s.client()), "https://g.example 5")
-  sso.has(device_problem(oauth.x("id", "", sso.BACK)), "x has no sign-in for devices")
+  sso.has(device_problem(oauth.x(oauth.App(id: "id", secret: "", back: sso.BACK))), "x has no sign-in for devices")
 }
 
 // ================================================================ registering a program
@@ -370,11 +373,25 @@ fn test_devices_that_do_not_work() -> ! {
 fn test_registering() -> ! {
   let s = sso.start(26573)
   s.put("/register", sso.Page(code: 201, body: "\{\"client_id\":\"new-1\",\"client_secret\":\"new-secret\"\}"))
-  let r = oauth.register(s.url(""), {"client_name": "Shop"}, oauth.Settings())
+  let r = oauth.register(s.url(""), oauth.Registration(name: "Shop", backs: [sso.BACK]), oauth.Settings())
   assert_eq(r.client_id, "new-1")
   assert_eq(r.client_secret, "new-secret")
-  assert_eq(s.last("/register").body, "\{\"client_name\":\"Shop\"\}")
+  let first = "\{\"client_name\":\"Shop\",\"token_endpoint_auth_method\":\"client_secret_basic\",\"redirect_uris\":[\"{sso.BACK}\"]"
+  assert_eq(s.last("/register").body, "{first}\}")
   assert(not json.encode(r).contains("new-secret"))
+  assert_eq(r.app(sso.BACK).id, "new-1")
+  assert_eq(r.app(sso.BACK).secret, "new-secret")
+
+  let more = oauth.Registration(name: "Shop", backs: [sso.BACK], scopes: [oauth.OpenId, oauth.Email]).with("contacts", ["ana@example.com"])
+  let _ = oauth.register(s.url(""), more, oauth.Settings())?
+  assert_eq(s.last("/register").body, "{first},\"scope\":\"openid email\",\"contacts\":[\"ana@example.com\"]\}")
+
+  // An address to come back to is checked like a client's.
+  let bad = oauth.Registration(name: "Shop", backs: ["http://shop.example/back"])
+  match oauth.register(s.url(""), bad, oauth.Settings()) {
+    ok(_) -> assert(false)
+    err(e) -> sso.has(e.message, "an address to come back to")
+  }
 
   s.put("/register", sso.Page(code: 201, body: "\{\}"))
   sso.has(registering(s.url("")), "gave no client_id")
@@ -385,7 +402,7 @@ fn test_registering() -> ! {
 }
 
 private fn registering(address: String) -> String {
-  match oauth.register(address, {"client_name": "Shop"}, oauth.Settings()) {
+  match oauth.register(address, oauth.Registration(name: "Shop", backs: [sso.BACK]), oauth.Settings()) {
     ok(r) -> r.client_id
     err(e) -> e.message
   }

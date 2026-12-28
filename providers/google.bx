@@ -10,5 +10,13 @@ fn provider() -> oauth.Provider {
   p.name = "google"
   // Older tokens leave out the https://.
   p.other_issuers = ["accounts.google.com"]
+  p.offline = oauth.WithField("access_type", "offline")
+  p.company_claim = "hd"
+  p.check_app = check_app
   p
+}
+
+// Google's client ids all end the same way.
+fn check_app(app: oauth.App) -> String {
+  app.secret.ends_with(".apps.googleusercontent.com") ? "the secret is a client id of Google: are the two in each other's place?" : ""
 }

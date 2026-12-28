@@ -5,7 +5,7 @@
 
 import base64
 import crypto
-import grants.{tokens}
+import grants.{scopes, tokens}
 import json
 import requests.{addresses, calls, metadata}
 import oauth
@@ -27,23 +27,34 @@ let OURS = [
   "response_mode",
   "request",
   "request_uri",
-  "max_age"
+  "max_age",
+  "prompt",
+  "login_hint",
+  // Without the check of the ID token it would keep nobody out.
+  "hd"
 ]
 
 // Who asks, and of whom, in one text. The address that gives tokens is in
 // it: a provider that names another one's page as its own is another one.
 fn identity(c: oauth.Client) -> String {
   let p = c.provider
-  let parts = [p.name, p.issuer, p.endpoints.authorization, p.endpoints.token, c.id, c.redirect_uri]
+  let parts = [p.name, p.issuer, p.endpoints.authorization, p.endpoints.token, c.app.id, c.app.back]
   crypto.sha256(json.encode(parts).to_bytes()).hex()
 }
 
 // Stops at settings that can't work, before anybody is sent anywhere.
 fn check(c: oauth.Client) -> ! {
-  if c.id == "" {
-    addresses.bad_setting("the client id is empty")?
+  check_app(c)
+  scopes.check(c.wanted)
+  if c.stays and c.provider.offline == oauth.NeverGiven {
+    addresses.bad_setting("{c.provider.name} gives no refresh tokens, so .offline() can't work")?
   }
-  addresses.check(c.redirect_uri, "the address the visitor comes back to", c.settings)
+  if c.domain != "" and c.provider.company_claim == "" {
+    addresses.bad_setting("{c.provider.name} doesn't say which company somebody is of, so .company() can't work")?
+  }
+  if c.prompts.len() > 1 and c.prompts.contains(oauth.NoPage) {
+    addresses.bad_setting("NoPage shows no page, so it can't go with another prompt")?
+  }
   let s = c.settings
   if s.timeout_ms < 1 or s.max_size < 1 or s.max_depth < 1 or s.max_answer < 1 or s.max_id_token < 1 or s.sign_in_seconds < 1 or s.max_waiting < 1 {
     addresses.bad_setting("timeout_ms, max_size, max_depth, max_answer, max_id_token, max_waiting and sign_in_seconds are 1 or more")?
@@ -56,6 +67,33 @@ fn check(c: oauth.Client) -> ! {
       addresses.bad_setting("{f.name} can't be set with .with(): the package makes it, or has a method for it")?
     }
   }
+}
+
+/*
+  The id, the secret and the address back are three texts that a program can
+  mix up. Nothing here shows what it was given: the secret could be in any
+  of the three places.
+*/
+private fn check_app(c: oauth.Client) -> ! {
+  let app = c.app
+  if app.id == "" {
+    addresses.bad_setting("the client id is empty")?
+  }
+  if is_address(app.secret) or is_address(app.id) and not is_address(app.back) {
+    addresses.bad_setting("the id, the secret and the address back are in each other's places: write their names, oauth.App(id: ..., secret: ..., back: ...)")?
+  }
+  addresses.check(app.back, "the address the visitor comes back to", c.settings)
+  let wrong = match c.provider.check_app {
+    some(look) -> look(app)
+    none -> ""
+  }
+  if wrong != "" {
+    addresses.bad_setting(wrong)?
+  }
+}
+
+private fn is_address(text: String) -> Bool {
+  text.starts_with("https://") or text.starts_with("http://")
 }
 
 fn begin(c: oauth.Client, next: String, note: String) -> oauth.Begin! {
@@ -71,7 +109,7 @@ fn begin(c: oauth.Client, next: String, note: String) -> oauth.Begin! {
   )
   let saved = pending.save(c, p)
   match pretend.answer_for(c.provider.name) {
-    some(a) -> return oauth.Begin(calls.with_fields(c.redirect_uri, a.fields(p.state)), saved)
+    some(a) -> return oauth.Begin(calls.with_fields(c.app.back, a.fields(p.state)), saved)
     none -> {}
   }
 
@@ -91,12 +129,13 @@ fn begin(c: oauth.Client, next: String, note: String) -> oauth.Begin! {
 private fn asked(c: oauth.Client, p: pending.Pending) -> List[oauth.Field] {
   var out = [
     oauth.Field("response_type", "code"),
-    oauth.Field("client_id", c.id),
-    oauth.Field("redirect_uri", c.redirect_uri),
+    oauth.Field("client_id", c.app.id),
+    oauth.Field("redirect_uri", c.app.back),
     oauth.Field("state", p.state)
   ]
-  if c.wanted.len() > 0 {
-    out.push(oauth.Field("scope", c.wanted.join(c.provider.separator)))
+  let scope = scopes.asked(c)
+  if scope != "" {
+    out.push(oauth.Field("scope", scope))
   }
   if asks_identity(c) {
     out.push(oauth.Field("nonce", p.nonce))
@@ -111,6 +150,25 @@ private fn asked(c: oauth.Client, p: pending.Pending) -> List[oauth.Field] {
   }
   if c.newest_sign_in >= 0 {
     out.push(oauth.Field("max_age", "{c.newest_sign_in}"))
+  }
+  var prompts: List[String] = []
+  for p in c.prompts {
+    prompts.push(p.text())
+  }
+  if prompts.len() > 0 {
+    out.push(oauth.Field("prompt", prompts.join(" ")))
+  }
+  if c.account != "" {
+    out.push(oauth.Field(c.provider.hint_field, c.account))
+  }
+  if c.domain != "" {
+    out.push(oauth.Field(c.provider.company_claim, c.domain))
+  }
+  if c.stays {
+    match c.provider.offline {
+      WithField(name, value) -> out.push(oauth.Field(name, value))
+      _ -> {}
+    }
   }
   for r in c.resources {
     out.push(oauth.Field("resource", r))
@@ -129,7 +187,7 @@ fn challenge(verifier: String) -> String {
 // Whether an ID token must come back: the provider speaks OpenID Connect,
 // and the program asked who it is. Apple gives one without the scope.
 fn asks_identity(c: oauth.Client) -> Bool {
-  c.provider.openid and (c.wanted.contains("openid") or c.provider.always_identity)
+  c.provider.openid and (scopes.has(c.wanted, "openid") or c.provider.always_identity)
 }
 
 /*
@@ -145,5 +203,5 @@ private fn pushed(c: oauth.Client, known: metadata.Known, fields: List[oauth.Fie
   if name == "" {
     addresses.no_answer("{c.provider.name} took the pushed request and gave no request_uri")?
   }
-  [oauth.Field("client_id", c.id), oauth.Field("request_uri", name)]
+  [oauth.Field("client_id", c.app.id), oauth.Field("request_uri", name)]
 }

@@ -18,7 +18,7 @@ fn address(c: oauth.Client, id_token: String, back_to: String) -> String! {
   if page == "" {
     addresses.bad_setting("{c.provider.name} has no page to sign out: end your own session only")?
   }
-  var fields = [oauth.Field("client_id", c.id), oauth.Field(c.provider.logout_field, back_to)]
+  var fields = [oauth.Field("client_id", c.app.id), oauth.Field(c.provider.logout_field, back_to)]
   if id_token != "" {
     fields.push(oauth.Field("id_token_hint", id_token))
   }
@@ -47,18 +47,18 @@ fn check(c: oauth.Client, text: String) -> oauth.LoggedOut! {
     none -> false
   }
   if not is_logout {
-    addresses.refuse("not_logout", "the token isn't about signing out")?
+    addresses.refuse(oauth.NotLogout, "the token isn't about signing out")?
   }
   match t.claim("nonce") {
-    some(_) -> addresses.refuse("not_logout", "the token has a nonce, which a logout token never has")?
+    some(_) -> addresses.refuse(oauth.NotLogout, "the token has a nonce, which a logout token never has")?
     none -> {}
   }
   let session = t.text("sid")
   if t.subject == "" and session == "" {
-    addresses.refuse("subject", "the token doesn't say who signed out")?
+    addresses.refuse(oauth.WrongPerson, "the token doesn't say who signed out")?
   }
   if t.id == "" {
-    addresses.refuse("id", "the token has no name of its own (\"jti\")")?
+    addresses.refuse(oauth.NoTokenId, "the token has no name of its own (\"jti\")")?
   }
   oauth.LoggedOut(provider: c.provider.name, user_id: t.subject, session: session, token_id: t.id)
 }

@@ -11,5 +11,6 @@ fn provider(pool: String) -> oauth.Provider {
   var p = openid.provider("https://cognito-idp.{region}.amazonaws.com/{pool}")
   p.name = "cognito"
   p.logout_field = "logout_uri"
+  p.offline = oauth.AlwaysGiven
   p
 }

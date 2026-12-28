@@ -1,5 +1,7 @@
 /*
   Bitbucket: https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/
+  What a program may do is chosen on its website. A request that asks for
+  more fails, and asking for less changes nothing.
 */
 
 import jsonvalue
@@ -14,8 +16,8 @@ fn provider() -> oauth.Provider {
       token: "https://bitbucket.org/site/oauth2/access_token",
       userinfo: "https://api.bitbucket.org/2.0/user"
     ),
-    scopes: ["account", "email"],
-    auth: "basic",
+    scopes: [oauth.BitbucketAccount, oauth.Email],
+    auth: oauth.Basic,
     profile: profile_of
   )
 }

@@ -17,12 +17,12 @@ private fn problem(c: oauth.Client) -> String {
 }
 
 private fn at(address: String) -> oauth.Client {
-  oauth.openid(address, "id", "", sso.BACK)
+  oauth.openid(address, oauth.App(id: "id", secret: "", back: sso.BACK))
 }
 
 fn test_only_https() {
   sso.has(problem(at("http://sso.shop.example")), "settings: oauth: the provider's address, \"http://sso.shop.example\", isn't https://")
-  sso.has(problem(at("ftp://sso.shop.example")), "starts with https://")
+  sso.has(problem(at("ftp://sso.shop.example")), "must start with https://")
   sso.has(problem(at("sso.shop.example")), "isn't an address")
   sso.has(problem(at("https://ana:pw@sso.shop.example")), "has a user or a password in it")
   sso.has(problem(at("https://sso.shop.example/#x")), "has a # part")
@@ -33,15 +33,15 @@ fn test_only_https() {
   }
 
   // The address people come back to.
-  sso.has(problem(oauth.github("id", "", "http://shop.example/back")), "the address the visitor comes back to, \"http://shop.example/back\", isn't https://")
-  assert_eq(problem(oauth.github("id", "", "http://[::1]:8080/back")), "ready")
-  let private_net = oauth.github("id", "", "http://shop:8080/back").with_settings(oauth.Settings(allow_http: true))
+  sso.has(problem(oauth.github(oauth.App(id: "id", secret: "", back: "http://shop.example/back"))), "the address the visitor comes back to, \"http://shop.example/back\", isn't https://")
+  assert_eq(problem(oauth.github(oauth.App(id: "id", secret: "", back: "http://[::1]:8080/back"))), "ready")
+  let private_net = oauth.github(oauth.App(id: "id", secret: "", back: "http://shop:8080/back")).with_settings(oauth.Settings(allow_http: true))
   assert_eq(problem(private_net), "ready")
 }
 
 fn test_settings_that_cannot_work() {
-  let c = oauth.github("id", "", sso.BACK)
-  sso.has(problem(oauth.github("", "", sso.BACK)), "the client id is empty")
+  let c = oauth.github(oauth.App(id: "id", secret: "", back: sso.BACK))
+  sso.has(problem(oauth.github(oauth.App(id: "", secret: "", back: sso.BACK))), "the client id is empty")
   sso.has(problem(c.with_settings(oauth.Settings(timeout_ms: 0))), "are 1 or more")
   sso.has(problem(c.with_settings(oauth.Settings(leeway_seconds: -1))), "can't be negative")
 }

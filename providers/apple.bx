@@ -10,18 +10,18 @@ import url
 
 let ISSUER = "https://appleid.apple.com"
 
-fn provider(key: oauth.AppleKey) -> oauth.Provider {
+fn provider(app: oauth.AppleApp) -> oauth.Provider {
   oauth.Provider(
     name: "apple",
     issuer: ISSUER,
     openid: true,
     always_identity: true,
-    scopes: ["name", "email"],
-    auth: "post",
+    scopes: [oauth.AppleName, oauth.Email],
+    auth: oauth.Post,
     // Apple's pages don't speak of PKCE. The nonce does the same here.
     pkce: false,
     form_post: true,
-    make_secret: fn(c) => secret(key, c.id, oauth.now(c.settings)),
+    make_secret: fn(c) => secret(app, oauth.now(c.settings)),
     profile: profile_of
   )
 }
@@ -30,13 +30,13 @@ fn provider(key: oauth.AppleKey) -> oauth.Provider {
   Apple's secret is a token you sign. It may last six months, and this one
   lasts five minutes: it's made for each request.
 */
-fn secret(key: oauth.AppleKey, client_id: String, now: Int) -> String! {
+fn secret(app: oauth.AppleApp, now: Int) -> String! {
   jwt
     .claims({"iat": now, "exp": now + 300})
-    .issuer(key.team)
-    .subject(client_id)
+    .issuer(app.team)
+    .subject(app.id)
     .audience(ISSUER)
-    .sign(jwt.es256(key.pem)?.named(key.key_id))
+    .sign(jwt.es256(app.pem)?.named(app.key_id))
 }
 
 /*

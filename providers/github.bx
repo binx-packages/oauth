@@ -16,8 +16,10 @@ fn provider(site: String, api: String) -> oauth.Provider {
       device: "{site}/login/device/code",
       userinfo: "{api}/user"
     ),
-    scopes: ["read:user", "user:email"],
-    auth: "post",
+    scopes: [oauth.GitHubUserRead, oauth.GitHubUserEmail],
+    auth: oauth.Post,
+    offline: oauth.WithScope("offline_access"),
+    hint_field: "login",
     profile: profile_of
   )
 }

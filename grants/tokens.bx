@@ -2,7 +2,7 @@
   Asking for tokens: each kind of request, and reading the answer.
 */
 
-import grants.{identity}
+import grants.{identity, scopes}
 import jsonvalue
 import jwt
 import requests.{addresses, calls, metadata}
@@ -60,7 +60,7 @@ fn for_code(c: oauth.Client, known: metadata.Known, code: String, verifier: Stri
   var fields = [
     oauth.Field("grant_type", "authorization_code"),
     oauth.Field("code", code),
-    oauth.Field("redirect_uri", c.redirect_uri)
+    oauth.Field("redirect_uri", c.app.back)
   ]
   if c.provider.pkce {
     fields.push(oauth.Field("code_verifier", verifier))
@@ -82,10 +82,19 @@ fn with_resources(c: oauth.Client, fields: List[oauth.Field]) -> List[oauth.Fiel
   out
 }
 
+// The client without `offline`: with nobody signed in, there's nobody to
+// stay signed in, and some providers refuse a request that asks it.
+fn alone(c: oauth.Client) -> oauth.Client {
+  var out = c
+  out.stays = false
+  out
+}
+
 fn with_scope(c: oauth.Client, fields: List[oauth.Field]) -> List[oauth.Field] {
   var out = fields
-  if c.wanted.len() > 0 {
-    out.push(oauth.Field("scope", c.wanted.join(c.provider.separator)))
+  let scope = scopes.asked(c)
+  if scope != "" {
+    out.push(oauth.Field("scope", scope))
   }
   out
 }
@@ -100,7 +109,7 @@ private fn ask(c: oauth.Client, known: metadata.Known, fields: List[oauth.Field]
 */
 fn refresh(c: oauth.Client, old: oauth.Tokens) -> oauth.Tokens! {
   if old.refresh_token == "" {
-    addresses.refuse("refresh_token", "there's no refresh token: the person must sign in again (ask for the scope offline_access, or what {c.provider.name} calls it)")?
+    addresses.refuse(oauth.NoRefreshToken, "there's no refresh token: the person must sign in again, with a client that asks for one: .offline()")?
   }
   let known = metadata.find(c.box, c.settings)
   let fields = [oauth.Field("grant_type", "refresh_token"), oauth.Field("refresh_token", old.refresh_token)]
@@ -121,7 +130,7 @@ fn refresh(c: oauth.Client, old: oauth.Tokens) -> oauth.Tokens! {
     let now = id_token.check(lasting, known, new.id_token, id_token.Expected(access_token: new.access_token))
     let before = jwt.unverified(old.id_token)
     if now.subject != before.subject or now.issuer != before.issuer {
-      addresses.refuse("subject", "the refreshed ID token is about somebody else")?
+      addresses.refuse(oauth.WrongPerson, "the refreshed ID token is about somebody else")?
     }
   }
   new
@@ -137,7 +146,7 @@ fn read(c: oauth.Client, answer: calls.Answer) -> oauth.Tokens! {
   }
   let kind = calls.text_of(body, "token_type") ?: "Bearer"
   if kind.lower() != "bearer" and kind != "N_A" {
-    addresses.refuse("token_type", "{c.provider.name} gave a token of the kind {addresses.quoted(kind)}, and only Bearer is known here")?
+    addresses.refuse(oauth.NotBearer, "{c.provider.name} gave a token of the kind {addresses.quoted(kind)}, and only Bearer is known here")?
   }
   oauth.Tokens(
     access_token: access,

@@ -5,7 +5,6 @@
 
 import base64
 import jwt
-import requests.{addresses}
 import oauth
 import url
 
@@ -18,54 +17,53 @@ type Proof {
   secrets: List[String] = []
 }
 
-let METHODS = ["none", "basic", "post", "client_secret_jwt", "private_key_jwt"]
-
 fn prove(c: oauth.Client, e: oauth.Endpoints) -> Proof! {
   let secret = match c.provider.make_secret {
     some(make) -> make(c)?
-    none -> c.secret
+    none -> c.app.secret
   }
-  match method(c, e, secret)? {
-    "none" -> Proof(fields: [oauth.Field("client_id", c.id)])
-    "basic" -> {
+  match method(c, e, secret) {
+    NoProof -> Proof(fields: [oauth.Field("client_id", c.app.id)])
+    Basic -> {
       // Both are encoded first (RFC 6749, 2.3.1): a `:` in one would move
       // the border between them.
-      let pair = base64.encode("{url.encode(c.id)}:{url.encode(secret)}".to_bytes())
+      let pair = base64.encode("{url.encode(c.app.id)}:{url.encode(secret)}".to_bytes())
       Proof(headers: {"Authorization": "Basic {pair}"}, secrets: [secret, pair])
     }
-    "post" -> Proof(fields: [oauth.Field("client_id", c.id), oauth.Field("client_secret", secret)], secrets: [secret])
-    "client_secret_jwt" -> signed(c, e, jwt.key("HS256", secret)?)
-    _ -> match c.signer {
+    Post -> Proof(fields: [oauth.Field("client_id", c.app.id), oauth.Field("client_secret", secret)], secrets: [secret])
+    SecretJwt -> signed(c, e, jwt.key("HS256", secret)?)
+    KeyJwt -> match c.signer {
       some(k) -> signed(c, e, k)
-      none -> Invalid("oauth: private_key_jwt needs a key: .sign_with(key)", {"reason": "settings"})
+      none -> Invalid("oauth: KeyJwt needs a key: .sign_with(key)", {"reason": oauth.WrongSetting.text()})
     }
   }
 }
 
-fn method(c: oauth.Client, e: oauth.Endpoints, secret: String) -> String! {
-  let asked = c.method ?: c.provider.auth
-  if asked != "" {
-    if not METHODS.contains(asked) {
-      addresses.bad_setting("{addresses.quoted(asked)} isn't a way to prove who the program is: {METHODS.join(", ")}")?
-    }
-    return asked
+fn method(c: oauth.Client, e: oauth.Endpoints, secret: String) -> oauth.Auth {
+  // What the program said, what is known of the provider, and then what the
+  // provider's page offers.
+  match c.method {
+    some(chosen) -> return chosen
+    none -> {}
+  }
+  match c.provider.auth {
+    some(known) -> return known
+    none -> {}
   }
   match c.signer {
-    some(_) -> return "private_key_jwt"
+    some(_) -> return oauth.KeyJwt
     none -> {}
   }
   if secret == "" {
-    return "none"
+    return oauth.NoProof
   }
-  // The provider's choice; `basic` is the one all must have.
-  let offered = e.auth_methods
-  if offered.len() == 0 or offered.contains("client_secret_basic") {
-    return "basic"
+  // Every provider must take Basic, so it's for all that say nothing.
+  for one in [oauth.Basic, oauth.Post, oauth.SecretJwt] {
+    if e.auth_methods.contains(one.text()) {
+      return one
+    }
   }
-  if offered.contains("client_secret_post") {
-    return "post"
-  }
-  offered.contains("client_secret_jwt") ? "client_secret_jwt" : "basic"
+  oauth.Basic
 }
 
 /*
@@ -82,16 +80,16 @@ private fn signed(c: oauth.Client, e: oauth.Endpoints, key: jwt.Key) -> Proof! {
     e.token
   }
   let made = jwt
-    .claims({"client_id": c.id})
-    .issuer(c.id)
-    .subject(c.id)
+    .claims({"client_id": c.app.id})
+    .issuer(c.app.id)
+    .subject(c.app.id)
     .audience(to)
     .expires_in(60)
     .random_id()
     .sign(key)
   Proof(
     fields: [
-      oauth.Field("client_id", c.id),
+      oauth.Field("client_id", c.app.id),
       oauth.Field("client_assertion_type", "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"),
       oauth.Field("client_assertion", made)
     ],

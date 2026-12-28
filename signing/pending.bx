@@ -75,7 +75,7 @@ fn open(text: String, keys: List[String], purpose: String) -> String?! {
 
 // Only sent over HTTPS, unless the program runs on this computer.
 private fn is_secure(c: oauth.Client) -> Bool {
-  c.redirect_uri.starts_with("https://") or c.provider.form_post
+  c.app.back.starts_with("https://") or c.provider.form_post
 }
 
 /*
@@ -86,7 +86,7 @@ fn cookie_name(c: oauth.Client) -> String {
   if c.settings.cookie_name != "" {
     return c.settings.cookie_name
   }
-  c.redirect_uri.starts_with("https://") ? "__Host-oauth_{c.provider.name}" : "oauth_{c.provider.name}"
+  c.app.back.starts_with("https://") ? "__Host-oauth_{c.provider.name}" : "oauth_{c.provider.name}"
 }
 
 private fn cookie(c: oauth.Client, value: String, seconds: Int) -> http.Cookie {
@@ -155,6 +155,6 @@ fn load(c: oauth.Client, text: String) -> Pending! {
   let read: Pending? = json.decode(kept ?? "")
   match read {
     some(p) -> p
-    none -> Unauthorized("oauth: this browser has no sign-in waiting: it took too long, was used already, started in another browser, or cookies are off", {"reason": "no_sign_in"})
+    none -> Unauthorized("oauth: this browser has no sign-in waiting: it took too long, was used already, started in another browser, or cookies are off", {"reason": oauth.NoSignIn.text()})
   }
 }

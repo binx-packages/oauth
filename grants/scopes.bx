@@ -1,0 +1,166 @@
+/*
+  What to ask for: the texts of `oauth.Scope`, each as its provider's
+  documentation writes it, and what a client asks in the end.
+*/
+
+import oauth
+import requests.{addresses}
+
+let AT_GOOGLE = "https://www.googleapis.com/auth/"
+let AT_MICROSOFT = "https://graph.microsoft.com/"
+
+fn text(s: oauth.Scope) -> String {
+  match s {
+    OpenId -> "openid"
+    Email -> "email"
+    Profile -> "profile"
+    Phone -> "phone"
+    Address -> "address"
+
+    // developers.google.com/identity/protocols/oauth2/scopes
+    GoogleCalendar -> "{AT_GOOGLE}calendar"
+    GoogleCalendarRead -> "{AT_GOOGLE}calendar.readonly"
+    GoogleContactsRead -> "{AT_GOOGLE}contacts.readonly"
+    GoogleDocs -> "{AT_GOOGLE}documents"
+    GoogleDriveFiles -> "{AT_GOOGLE}drive.file"
+    GoogleDriveRead -> "{AT_GOOGLE}drive.readonly"
+    GoogleMailRead -> "{AT_GOOGLE}gmail.readonly"
+    GoogleMailSend -> "{AT_GOOGLE}gmail.send"
+    GoogleSheets -> "{AT_GOOGLE}spreadsheets"
+    GoogleSheetsRead -> "{AT_GOOGLE}spreadsheets.readonly"
+    GoogleTasks -> "{AT_GOOGLE}tasks"
+    GoogleYouTubeRead -> "{AT_GOOGLE}youtube.readonly"
+
+    // docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps
+    GitHubGists -> "gist"
+    GitHubNotifications -> "notifications"
+    GitHubOrganizationsRead -> "read:org"
+    GitHubPackagesRead -> "read:packages"
+    GitHubPublicRepositories -> "public_repo"
+    GitHubRepositories -> "repo"
+    GitHubUserEmail -> "user:email"
+    GitHubUserRead -> "read:user"
+
+    // learn.microsoft.com/en-us/graph/permissions-reference
+    MicrosoftCalendars -> "Calendars.ReadWrite"
+    MicrosoftCalendarsRead -> "Calendars.Read"
+    MicrosoftContactsRead -> "Contacts.Read"
+    MicrosoftFiles -> "Files.ReadWrite"
+    MicrosoftFilesRead -> "Files.Read"
+    MicrosoftMailRead -> "Mail.Read"
+    MicrosoftMailSend -> "Mail.Send"
+    MicrosoftUserRead -> "User.Read"
+
+    // developer.apple.com/documentation/signinwithapplerestapi
+    AppleName -> "name"
+
+    // developers.facebook.com/docs/permissions
+    FacebookFriends -> "user_friends"
+    FacebookPages -> "pages_show_list"
+    FacebookProfile -> "public_profile"
+
+    // docs.gitlab.com/integration/oauth_provider
+    GitLabApi -> "api"
+    GitLabApiRead -> "read_api"
+    GitLabRepositories -> "write_repository"
+    GitLabRepositoriesRead -> "read_repository"
+    GitLabUserRead -> "read_user"
+
+    // learn.microsoft.com/en-us/linkedin/shared/authentication/authorization-code-flow
+    LinkedInPost -> "w_member_social"
+
+    // docs.discord.com/developers/topics/oauth2
+    DiscordConnections -> "connections"
+    DiscordIdentify -> "identify"
+    DiscordServerJoin -> "guilds.join"
+    DiscordServerMember -> "guilds.members.read"
+    DiscordServers -> "guilds"
+
+    // developer.atlassian.com/cloud/bitbucket/rest/intro
+    BitbucketAccount -> "account"
+    BitbucketPullRequests -> "pullrequest:write"
+    BitbucketPullRequestsRead -> "pullrequest"
+    BitbucketRepositories -> "repository:write"
+    BitbucketRepositoriesRead -> "repository"
+
+    // docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code
+    XBookmarksRead -> "bookmark.read"
+    XFollowsRead -> "follows.read"
+    XLikesRead -> "like.read"
+    XListsRead -> "list.read"
+    XMessagesRead -> "dm.read"
+    XPostsRead -> "tweet.read"
+    XPostsWrite -> "tweet.write"
+    XUsersEmail -> "users.email"
+    XUsersRead -> "users.read"
+
+    OwnScope(name) -> name
+  }
+}
+
+// These, as one value of a form.
+fn joined(all: List[oauth.Scope], commas: Bool) -> String {
+  var names: List[String] = []
+  for s in all {
+    names.push(text(s))
+  }
+  names.join(commas ? "," : " ")
+}
+
+/*
+  What this client asks for, in one text: what the program chose, and the
+  scope that gives a refresh token when it wants one that way.
+*/
+fn asked(c: oauth.Client) -> String {
+  var all = c.wanted
+  if c.stays {
+    match c.provider.offline {
+      WithScope(name) -> {
+        if not has(all, name) {
+          all.push(oauth.OwnScope(name))
+        }
+      }
+      _ -> {}
+    }
+  }
+  joined(all, c.provider.commas)
+}
+
+// By their texts: `OwnScope("openid")` is the same as `OpenId`.
+fn has(all: List[oauth.Scope], name: String) -> Bool {
+  for s in all {
+    if text(s) == name {
+      return true
+    }
+  }
+  false
+}
+
+// Stops at a scope that isn't one: two in one text would hide the second.
+fn check(all: List[oauth.Scope]) -> ! {
+  for s in all {
+    let name = text(s)
+    if name == "" or name.contains(" ") {
+      addresses.bad_setting("{addresses.quoted(name)} isn't a scope: give them one by one")?
+    }
+  }
+}
+
+/*
+  Whether what the provider allowed has this one. Some answer with another
+  name than the one they were asked with: Google with whole addresses for
+  "email" and "profile", and Microsoft for all of its API's.
+*/
+fn allows(said: List[String], wanted: oauth.Scope) -> Bool {
+  let name = text(wanted)
+  if said.contains(name) or said.contains("{AT_GOOGLE}userinfo.{name}") {
+    return true
+  }
+  let whole = "{AT_MICROSOFT}{name}".lower()
+  for s in said {
+    if s.lower() == whole {
+      return true
+    }
+  }
+  false
+}

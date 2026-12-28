@@ -3,15 +3,38 @@
   ask what it is. And registering a program with a provider.
 */
 
-import grants.{tokens}
+import grants.{scopes, tokens}
+import json
 import jsonvalue
 import requests.{addresses, calls, metadata}
 import oauth
 
-// The kinds of token of RFC 8693, by their short names.
-fn kind_name(kind: String) -> String {
-  let short = ["access_token", "refresh_token", "id_token", "saml1", "saml2", "jwt"]
-  short.contains(kind) ? "urn:ietf:params:oauth:token-type:{kind}" : kind
+let KIND = "urn:ietf:params:oauth:token-type:"
+
+// The kinds of token of RFC 8693, as they travel.
+fn kind_text(kind: oauth.TokenKind) -> String {
+  match kind {
+    AccessToken -> "{KIND}access_token"
+    RefreshToken -> "{KIND}refresh_token"
+    IdToken -> "{KIND}id_token"
+    Jwt -> "{KIND}jwt"
+    Saml1 -> "{KIND}saml1"
+    Saml2 -> "{KIND}saml2"
+    OwnKind(name) -> name
+  }
+}
+
+// The kind that a text says; an access token when it says nothing.
+fn kind_of(text: String) -> oauth.TokenKind {
+  if text == "" {
+    return oauth.AccessToken
+  }
+  for k in [oauth.AccessToken, oauth.RefreshToken, oauth.IdToken, oauth.Jwt, oauth.Saml1, oauth.Saml2] {
+    if kind_text(k) == text {
+      return k
+    }
+  }
+  oauth.OwnKind(text)
 }
 
 fn exchange(c: oauth.Client, x: oauth.Exchange) -> oauth.Tokens! {
@@ -21,20 +44,22 @@ fn exchange(c: oauth.Client, x: oauth.Exchange) -> oauth.Tokens! {
   var fields = [
     oauth.Field("grant_type", "urn:ietf:params:oauth:grant-type:token-exchange"),
     oauth.Field("subject_token", x.token),
-    oauth.Field("subject_token_type", kind_name(x.kind))
+    oauth.Field("subject_token_type", kind_text(x.kind))
   ]
   if x.actor != "" {
     fields.push(oauth.Field("actor_token", x.actor))
-    fields.push(oauth.Field("actor_token_type", kind_name(x.actor_kind)))
+    fields.push(oauth.Field("actor_token_type", kind_text(x.actor_kind)))
   }
-  if x.wanted_kind != "" {
-    fields.push(oauth.Field("requested_token_type", kind_name(x.wanted_kind)))
+  match x.wanted_kind {
+    some(kind) -> fields.push(oauth.Field("requested_token_type", kind_text(kind)))
+    none -> {}
   }
   if x.audience != "" {
     fields.push(oauth.Field("audience", x.audience))
   }
-  if x.scope != "" {
-    fields.push(oauth.Field("scope", x.scope))
+  if x.scopes.len() > 0 {
+    scopes.check(x.scopes)
+    fields.push(oauth.Field("scope", scopes.joined(x.scopes, c.provider.commas)))
   }
   tokens.request(c, tokens.with_resources(c, fields))
 }
@@ -82,13 +107,17 @@ fn introspect(c: oauth.Client, token: String) -> oauth.Introspection! {
   )
 }
 
-// Registers a program (RFC 7591). `about` is a JSON object.
-fn register(provider: oauth.Provider, about: jsonvalue.Value, settings: oauth.Settings) -> oauth.Registered! {
+// Registers a program (RFC 7591).
+fn register(provider: oauth.Provider, about: oauth.Registration, settings: oauth.Settings) -> oauth.Registered! {
+  for back in about.backs {
+    addresses.check(back, "an address to come back to", settings)
+  }
+  scopes.check(about.scopes)
   let e = metadata.endpoints_of(provider, settings)
   if e.registration == "" {
     addresses.bad_setting("{addresses.shown(provider.issuer)} doesn't register programs by itself")?
   }
-  let answer = calls.post_json(e.registration, about.encode(), settings)
+  let answer = calls.post_json(e.registration, registration(about)?.encode(), settings)
   calls.check(answer, provider.name, [])
   let id = calls.text_of(answer.body, "client_id")
   if id == "" {
@@ -99,4 +128,21 @@ fn register(provider: oauth.Provider, about: jsonvalue.Value, settings: oauth.Se
     client_secret: calls.text_of(answer.body, "client_secret"),
     raw: answer.body.encode()
   )
+}
+
+// The registration in the standard's names.
+private fn registration(about: oauth.Registration) -> jsonvalue.Value! {
+  var o = jsonvalue
+    .object()
+    .string("client_name", about.name)
+    .string("token_endpoint_auth_method", about.auth.text())
+    .done()
+    .with("redirect_uris", jsonvalue.parse(json.encode(about.backs))?)
+  if about.scopes.len() > 0 {
+    o = o.with("scope", jsonvalue.string(scopes.joined(about.scopes, false)))
+  }
+  for name in about.more.keys() {
+    o = o.with(name, jsonvalue.parse(about.more[name] ?? "null")?)
+  }
+  o
 }

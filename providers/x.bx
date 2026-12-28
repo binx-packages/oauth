@@ -14,8 +14,9 @@ fn provider() -> oauth.Provider {
       revocation: "https://api.x.com/2/oauth2/revoke",
       userinfo: "https://api.x.com/2/users/me"
     ),
-    scopes: ["users.read", "tweet.read", "users.email"],
-    auth: "basic",
+    scopes: [oauth.XUsersRead, oauth.XPostsRead, oauth.XUsersEmail],
+    auth: oauth.Basic,
+    offline: oauth.WithScope("offline.access"),
     profile: profile_of
   )
 }

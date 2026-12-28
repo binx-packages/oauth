@@ -52,7 +52,7 @@ fn get(address: String, token: String, settings: oauth.Settings) -> Answer! {
 
 private fn read(address: String, sent: http.Response!, secrets: List[String], settings: oauth.Settings) -> Answer! {
   let answer = sent catch e {
-    return Unavailable("oauth: {addresses.shown(address)} gave no answer to use: {clean(e.message, secrets)}", {"reason": "provider"})
+    return Unavailable("oauth: {addresses.shown(address)} gave no answer to use: {clean(e.message, secrets)}", {"reason": oauth.ProviderDown.text()})
   }
   if answer.redirect() {
     addresses.no_answer("{addresses.shown(address)} answered with a redirect, which isn't followed")?
@@ -70,7 +70,7 @@ private fn read(address: String, sent: http.Response!, secrets: List[String], se
   }
   let options = jsonvalue.Options(duplicates: "error", max_depth: settings.max_depth, max_size: settings.max_size)
   let body = jsonvalue.parse_with(answer.body, options) catch e {
-    return Unavailable("oauth: {addresses.shown(address)} answered {answer.code} with something that isn't JSON: {clean(e.message, secrets)}", {"reason": "provider"})
+    return Unavailable("oauth: {addresses.shown(address)} answered {answer.code} with something that isn't JSON: {clean(e.message, secrets)}", {"reason": oauth.ProviderDown.text()})
   }
   Answer(answer.code, body, answer.body, kind)
 }
@@ -115,9 +115,9 @@ fn check(answer: Answer, who: String, secrets: List[String]) -> ! {
   }
   let told = if why == "" { "" } else { ": {addresses.quoted(clean(why, secrets))}" }
   let message = "oauth: {who} refused: {addresses.quoted(clean(code, secrets))}{told}"
-  let fields = {"reason": "refused", "error": clean(code, secrets)}
+  let fields = {"reason": oauth.Refused.text(), "error": clean(code, secrets)}
   if code == "temporarily_unavailable" or code == "server_error" {
-    return Unavailable(message, {"reason": "provider", "error": code})
+    return Unavailable(message, {"reason": oauth.ProviderDown.text(), "error": code})
   }
   return Unauthorized(message, fields)
 }

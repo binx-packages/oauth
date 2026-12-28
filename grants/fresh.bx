@@ -128,7 +128,7 @@ private fn watch(held: oauth.Tokens, unsaved: Bool, work: Work, box: Channel[Ask
   let p = spawn work_once(held, unsaved, work, box)
   match p.wait() {
     Finished -> {}
-    _ -> tell(Unavailable("oauth: renewing the token crashed", {"reason": "provider"}), box)
+    _ -> tell(Unavailable("oauth: renewing the token crashed", {"reason": oauth.ProviderDown.text()}), box)
   }
 }
 
@@ -152,6 +152,6 @@ private fn renew_and_save(held: oauth.Tokens, unsaved: Bool, work: Work, box: Ch
 fn ask(box: Channel[Ask], refused: String, wait_ms: Int) -> oauth.Tokens! {
   let reply: Channel[oauth.Tokens!] = channel()
   box.send(Want(refused, reply))
-  let late: oauth.Tokens! = Unavailable("oauth: the token wasn't renewed in time", {"reason": "provider"})
+  let late: oauth.Tokens! = Unavailable("oauth: the token wasn't renewed in time", {"reason": oauth.ProviderDown.text()})
   reply.receive_within(wait_ms).value() ?? late
 }

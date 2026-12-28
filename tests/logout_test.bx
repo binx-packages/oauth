@@ -25,7 +25,7 @@ fn test_signing_out_there_too() -> ! {
     s.url("/logout?client_id=shop&post_logout_redirect_uri=https%3A%2F%2Fshop.example%2Fbye&id_token_hint=an-id-token")
   )
   sso.has(where_to(c.logout(t, "http://shop.example/bye")), "isn't https://")
-  sso.has(where_to(oauth.github("id", "", sso.BACK).logout(t, "https://shop.example/")), "github has no page to sign out")
+  sso.has(where_to(oauth.github(oauth.App(id: "id", secret: "", back: sso.BACK)).logout(t, "https://shop.example/")), "github has no page to sign out")
 }
 
 // ================================================================ the provider tells
@@ -67,7 +67,7 @@ fn test_a_logout_token() -> ! {
 
   let forged = jwt.payload(good.encode().to_bytes()).typ("JWT").sign(jwt.generate("ES256")?.named("one"))
   sso.has(heard(c, forged), "signature: ")
-  sso.has(heard(oauth.github("id", "", sso.BACK), typed), "settings: ")
+  sso.has(heard(oauth.github(oauth.App(id: "id", secret: "", back: sso.BACK)), typed), "settings: ")
 }
 
 fn test_the_route_the_provider_calls() -> ! {
@@ -91,7 +91,7 @@ fn test_the_route_the_provider_calls() -> ! {
   assert_eq(app.answer(http.incoming("POST", "/broken").with_form(form)).code, 500)
 
   // The provider's keys can't be had: it may try again.
-  let away = oauth.openid("http://127.0.0.1:26598", "id", "", sso.BACK)
+  let away = oauth.openid("http://127.0.0.1:26598", oauth.App(id: "id", secret: "", back: sso.BACK))
   let later = http.routes().post("/out", away.logged_out(fn(_o) => told.send("")))
   assert_eq(later.answer(http.incoming("POST", "/out").with_form(form)).code, 503)
 }

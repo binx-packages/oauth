@@ -14,7 +14,7 @@ let REALM = "http://127.0.0.1:26601/realms/shop"
 let BACK = "http://localhost:8080/auth/keycloak/callback"
 
 private fn program(id: String, client_secret: String) -> oauth.Client {
-  oauth.keycloak(REALM, id, client_secret, BACK).key(oauth.new_key())
+  oauth.keycloak(REALM, oauth.App(id: id, secret: client_secret, back: BACK)).key(oauth.new_key())
 }
 
 fn main() -> ! {
@@ -23,11 +23,11 @@ fn main() -> ! {
   let key = jwt.key("ES256", fs.read("{folder}/key.pem")?)?.named("interop")
 
   let own = shop.scopes([]).own_tokens()
-  let _ = shop.auth("post").scopes([]).own_tokens()?
+  let _ = shop.auth(oauth.Post).scopes([]).own_tokens()?
   print("its own token, with basic and with post")
   let _ = program("signed", "").sign_with(key).scopes([]).own_tokens()?
   print("private_key_jwt")
-  let _ = program("shared", "for-tests-only-shared-secret-0123456789").auth("client_secret_jwt").scopes([]).own_tokens()?
+  let _ = program("shared", "for-tests-only-shared-secret-0123456789").auth(oauth.SecretJwt).scopes([]).own_tokens()?
   print("client_secret_jwt")
 
   match program("shop", "a-wrong-one").scopes([]).own_tokens() {
@@ -42,7 +42,7 @@ fn main() -> ! {
   assert(b.address.contains("request_uri=urn"), b.address)
   let to = http.without_redirecting().get(b.address)?.header_of("Location") ?? ""
   assert(to.starts_with("{REALM}/login-actions/"), to)
-  let moved = oauth.keycloak(REALM, "shop", "for-tests-only-shop-secret", "http://localhost:8080/evil").key(oauth.new_key())
+  let moved = oauth.keycloak(REALM, oauth.App(id: "shop", secret: "for-tests-only-shop-secret", back: "http://localhost:8080/evil")).key(oauth.new_key())
   match moved.pushed().begin("/", "") {
     ok(_) -> assert(false)
     err(e) -> assert_eq(e.fields["reason"] ?? "", "refused")

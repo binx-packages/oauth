@@ -12,7 +12,7 @@ import sso
 
 private fn client(e: oauth.Endpoints, id: String) -> oauth.Client {
   let p = oauth.Provider(name: "example", endpoints: e, openid: true, profile: fn(_v) -> oauth.User! { oauth.User(id: "1") })
-  oauth.custom(p, id, "for-tests-only-7Fjfp0ZBr1KtDRbnfVdmIw", "https://client.example/cb").key(sso.APP_KEY)
+  oauth.custom(p, oauth.App(id: id, secret: "for-tests-only-7Fjfp0ZBr1KtDRbnfVdmIw", back: "https://client.example/cb")).key(sso.APP_KEY)
 }
 
 // RFC 7636, appendix B.

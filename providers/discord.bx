@@ -16,8 +16,8 @@ fn provider() -> oauth.Provider {
       userinfo: "https://discord.com/api/users/@me",
       says_issuer: true
     ),
-    scopes: ["identify", "email"],
-    auth: "basic",
+    scopes: [oauth.DiscordIdentify, oauth.Email],
+    auth: oauth.Basic,
     profile: profile_of
   )
 }

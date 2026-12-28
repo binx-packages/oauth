@@ -24,20 +24,20 @@ fn check(c: oauth.Client, known: metadata.Known, text: String, expected: Expecte
   check_issuer(c, known, t)
   check_audience(c, t)
   if t.subject == "" {
-    addresses.refuse("subject", "the ID token doesn't say who it's about")?
+    addresses.refuse(oauth.WrongPerson, "the ID token doesn't say who it's about")?
   }
   match t.issued_at {
     some(_) -> {}
-    none -> addresses.refuse("issued_at", "the ID token doesn't say when it was made")?
+    none -> addresses.refuse(oauth.NoDate, "the ID token doesn't say when it was made")?
   }
 
   if expected.nonce != "" {
     let nonce = t.text("nonce")
     if nonce == "" and not c.provider.nonce_optional {
-      addresses.refuse("nonce", "the ID token has no nonce: it wasn't made for this sign-in")?
+      addresses.refuse(oauth.WrongNonce, "the ID token has no nonce: it wasn't made for this sign-in")?
     }
     if nonce != "" and not crypto.equal(nonce.to_bytes(), expected.nonce.to_bytes()) {
-      addresses.refuse("nonce", "the ID token's nonce is another one's: it was made for another sign-in")?
+      addresses.refuse(oauth.WrongNonce, "the ID token's nonce is another one's: it was made for another sign-in")?
     }
   }
   check_access_token(t, expected.access_token)
@@ -54,9 +54,9 @@ fn check(c: oauth.Client, known: metadata.Known, text: String, expected: Expecte
 fn guard(c: oauth.Client, known: metadata.Known) -> jwt.Guard! {
   let keys = match known.keys {
     some(k) -> k
-    none -> return Invalid("oauth: {c.provider.name} doesn't say where its keys are, so nothing it signs can be checked", {"reason": "settings"})
+    none -> return Invalid("oauth: {c.provider.name} doesn't say where its keys are, so nothing it signs can be checked", {"reason": oauth.WrongSetting.text()})
   }
-  var g = jwt.guard(keys).audience(c.id).leeway(c.settings.leeway_seconds)
+  var g = jwt.guard(keys).audience(c.app.id).leeway(c.settings.leeway_seconds)
   if c.settings.clock >= 0 {
     g = g.at(time.from_unix(c.settings.clock))
   }
@@ -69,7 +69,7 @@ fn check_issuer(c: oauth.Client, known: metadata.Known, t: jwt.Token) -> ! {
     none -> t.issuer == known.endpoints.issuer or c.provider.other_issuers.contains(t.issuer)
   }
   if t.issuer == "" or not fits {
-    addresses.refuse("issuer", "the token is from {addresses.quoted(t.issuer)}, not from {known.endpoints.issuer}")?
+    addresses.refuse(oauth.WrongIssuer, "the token is from {addresses.quoted(t.issuer)}, not from {known.endpoints.issuer}")?
   }
 }
 
@@ -77,16 +77,16 @@ fn check_issuer(c: oauth.Client, known: metadata.Known, t: jwt.Token) -> ! {
 // asked for it (`azp`) must be this one.
 fn check_audience(c: oauth.Client, t: jwt.Token) -> ! {
   for name in t.audience {
-    if name != c.id and not c.audiences.contains(name) {
-      addresses.refuse("audience", "the token is also for {addresses.quoted(name)}, which isn't trusted: name it with .trust_audience(...) if it's yours")?
+    if name != c.app.id and not c.audiences.contains(name) {
+      addresses.refuse(oauth.WrongAudience, "the token is also for {addresses.quoted(name)}, which isn't trusted: name it with .trust_audience(...) if it's yours")?
     }
   }
   let asked_by = t.text("azp")
   if asked_by == "" and t.audience.len() > 1 {
-    addresses.refuse("azp", "the token is for several programs and doesn't say which one asked for it")?
+    addresses.refuse(oauth.WrongAsker, "the token is for several programs and doesn't say which one asked for it")?
   }
-  if asked_by != "" and asked_by != c.id and not c.audiences.contains(asked_by) {
-    addresses.refuse("azp", "another program asked for the token: {addresses.quoted(asked_by)}")?
+  if asked_by != "" and asked_by != c.app.id and not c.audiences.contains(asked_by) {
+    addresses.refuse(oauth.WrongAsker, "another program asked for the token: {addresses.quoted(asked_by)}")?
   }
 }
 
@@ -108,7 +108,7 @@ private fn check_access_token(t: jwt.Token, access_token: String) -> ! {
   }
   let right = base64.url_encode(hash.slice(0, hash.len() / 2))
   if not crypto.equal(right.to_bytes(), said.to_bytes()) {
-    addresses.refuse("at_hash", "the access token isn't the one that came with the ID token")?
+    addresses.refuse(oauth.WrongAccessToken, "the access token isn't the one that came with the ID token")?
   }
 }
 
@@ -122,14 +122,18 @@ private fn check_newest(c: oauth.Client, t: jwt.Token) -> ! {
   }
   let age = oauth.now(c.settings) - at
   if age > c.newest_sign_in + c.settings.leeway_seconds {
-    addresses.refuse("too_old", "the person typed their password longer ago than {c.newest_sign_in} seconds, or the provider doesn't say when")?
+    addresses.refuse(oauth.TooOld, "the person typed their password longer ago than {c.newest_sign_in} seconds, or the provider doesn't say when")?
   }
 }
 
 private fn check_claims(c: oauth.Client, t: jwt.Token) -> ! {
+  let theirs = t.text(c.provider.company_claim)
+  if c.domain != "" and theirs != c.domain {
+    addresses.refuse(oauth.WrongClaim, "the person isn't of {addresses.quoted(c.domain)}: the token says {addresses.quoted(theirs)}")?
+  }
   for f in c.claims {
     if t.text(f.name) != f.value {
-      addresses.refuse("claim", "the claim {f.name} is {addresses.quoted(t.text(f.name))}, not {addresses.quoted(f.value)}")?
+      addresses.refuse(oauth.WrongClaim, "the claim {f.name} is {addresses.quoted(t.text(f.name))}, not {addresses.quoted(f.value)}")?
     }
   }
   for rule in c.rules {

@@ -85,19 +85,29 @@ private fn routes(db: sqlite.Conn, social: oauth.Providers) -> http.Routes {
 
 // ================================================================ with pretend providers
 
-private fn show(db: sqlite.Conn, app: http.Routes, provider: String, user: oauth.User) -> ! {
+private fn show(db: sqlite.Conn, app: http.Routes, provider: oauth.Site, user: oauth.User) -> ! {
   oauth.fake(provider, user)
-  let res = oauth.visit(app, "/auth/{provider}?next=/orders")
+  let res = oauth.visit(app, "/auth/{provider.text()}?next=/orders")
   let cookie = (res.header_of("Set-Cookie") ?? "").split(";").first() ?? ""
   let page = app.answer(http.incoming("GET", "/orders").with_header("Cookie", cookie))
   let all = db.one("select count(*) as n from people")
-  print("{provider}, {user.email == "" ? "no checked address" : user.email}: {page.body} ({all.int("n") ?? 0} accounts)")
+  print("{provider.text()}, {user.email == "" ? "no checked address" : user.email}: {page.body} ({all.int("n") ?? 0} accounts)")
+}
+
+// This shop, as one provider knows it. With pretend providers any id does; a
+// program that always has them reads them with `env.settings`.
+private fn app_at(prefix: String, name: String) -> oauth.App {
+  oauth.App(
+    id: env.get("{prefix}_ID") ?? "id",
+    secret: env.get("{prefix}_SECRET") ?? "",
+    back: "{HOME}/auth/{name}/callback"
+  )
 }
 
 fn main() -> ! {
   let key = env.get("APP_KEY") ?? oauth.new_key()
-  let github = oauth.github(env.get("GITHUB_ID") ?? "id", env.get("GITHUB_SECRET") ?? "", "{HOME}/auth/github/callback")
-  let google = oauth.google(env.get("GOOGLE_ID") ?? "id", env.get("GOOGLE_SECRET") ?? "", "{HOME}/auth/google/callback")
+  let github = oauth.github(app_at("GITHUB", "github"))
+  let google = oauth.google(app_at("GOOGLE", "google")).prompt(oauth.ChooseAccount)
   let log = fn(e: Error) { print("sign-in: {e.message}") }
   let social = oauth.any([github.key(key).log(log), google.key(key).log(log)])
 
@@ -111,9 +121,9 @@ fn main() -> ! {
     return
   }
 
-  show(db, app, "github", oauth.User(id: "583231", name: "Ana Tremblay", email: "ana@example.com"))
+  show(db, app, oauth.GitHub, oauth.User(id: "583231", name: "Ana Tremblay", email: "ana@example.com"))
   // The same address, checked by Google too: the same account.
-  show(db, app, "google", oauth.User(id: "1137", name: "Ana T.", email: "ana@example.com"))
+  show(db, app, oauth.Google, oauth.User(id: "1137", name: "Ana T.", email: "ana@example.com"))
   // Somebody who only says it's their address: another account.
-  show(db, app, "github", oauth.User(id: "666", name: "Not Ana", claimed_email: "ana@example.com"))
+  show(db, app, oauth.GitHub, oauth.User(id: "666", name: "Not Ana", claimed_email: "ana@example.com"))
 }

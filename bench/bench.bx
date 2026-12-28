@@ -52,8 +52,8 @@ fn main() -> ! {
   let lines = fs.read("data/tokens.txt")?.trim().split("\n")
   http.fake({"sso.shop.example/keys": http.Response(200, "application/json", lines[0], [])})
   let e = oauth.Endpoints(issuer: ISSUER, authorization: "{ISSUER}/authorize", token: "{ISSUER}/token", keys: "{ISSUER}/keys", algorithms: ["RS256", "ES256"])
-  let p = oauth.Provider(name: "sso", endpoints: e, scopes: ["openid", "email"], openid: true, profile: fn(_v) -> oauth.User! { oauth.User() })
-  let c = oauth.custom(p, "shop", "for-tests-only-shop-secret", "https://shop.example/back").key("for-tests-only-a-key-of-the-shop-0123456789")
+  let p = oauth.Provider(name: "sso", endpoints: e, scopes: [oauth.OpenId, oauth.Email], openid: true, profile: fn(_v) -> oauth.User! { oauth.User() })
+  let c = oauth.custom(p, oauth.App(id: "shop", secret: "for-tests-only-shop-secret", back: "https://shop.example/back")).key("for-tests-only-a-key-of-the-shop-0123456789")
 
   // Once before the clock starts: the keys are fetched then.
   let _ = c.user_of(lines[1], "the-nonce-of-this-sign-in")?

@@ -8,7 +8,9 @@ import providers.{openid}
 fn provider() -> oauth.Provider {
   var p = openid.provider("https://www.linkedin.com/oauth")
   p.name = "linkedin"
-  p.auth = "post"
+  p.auth = oauth.Post
+  // Only the partners it approved get refresh tokens, without asking.
+  p.offline = oauth.AlwaysGiven
   // It takes PKCE only from phones' apps, and doesn't give the nonce back.
   p.pkce = false
   p.nonce_optional = true

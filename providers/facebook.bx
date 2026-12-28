@@ -6,7 +6,7 @@ import crypto
 import oauth
 import providers.{openid}
 
-let VERSION = "v23.0"
+let VERSION = "v27.0"
 
 fn provider(version: String) -> oauth.Provider {
   oauth.Provider(
@@ -16,8 +16,10 @@ fn provider(version: String) -> oauth.Provider {
       token: "https://graph.facebook.com/{version}/oauth/access_token",
       userinfo: "https://graph.facebook.com/{version}/me"
     ),
-    scopes: ["public_profile", "email"],
-    auth: "post",
+    scopes: [oauth.FacebookProfile, oauth.Email],
+    auth: oauth.Post,
+    // It has long-lived access tokens instead.
+    offline: oauth.NeverGiven,
     profile: profile_of
   )
 }
@@ -28,7 +30,7 @@ fn provider(version: String) -> oauth.Provider {
   address is verified, so it's only claimed.
 */
 fn profile_of(v: oauth.Visit) -> oauth.User! {
-  let proof = crypto.hmac_sha256(v.client.secret.to_bytes(), v.tokens.access_token.to_bytes()).hex()
+  let proof = crypto.hmac_sha256(v.client.app.secret.to_bytes(), v.tokens.access_token.to_bytes()).hex()
   let fields = "id,name,email,picture.type(large)"
   let me = v.get("{v.endpoints.userinfo}?fields={fields}&appsecret_proof={proof}")
   let picture = me.path("picture.data.url") ?? me

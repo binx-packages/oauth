@@ -16,7 +16,7 @@ fn start(c: oauth.Client) -> oauth.Device! {
   if address == "" {
     addresses.bad_setting("{c.provider.name} has no sign-in for devices")?
   }
-  let answer = tokens.post_as(c, known, address, tokens.with_scope(c, [oauth.Field("client_id", c.id)]))
+  let answer = tokens.post_as(c, known, address, tokens.with_scope(c, [oauth.Field("client_id", c.app.id)]))
   let body = answer.body
   let d = oauth.Device(
     code: calls.text_of(body, "user_code"),
@@ -69,5 +69,5 @@ fn wait(c: oauth.Client, device: oauth.Device) -> oauth.Tokens! {
     }
     d.wait_seconds = now.wait_seconds
   }
-  Unauthorized("oauth: nobody typed the code in time", {"reason": "refused", "error": "expired_token"})
+  Unauthorized("oauth: nobody typed the code in time", {"reason": oauth.Refused.text(), "error": oauth.ExpiredCode.text()})
 }

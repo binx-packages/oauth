@@ -8,7 +8,9 @@ import providers.{openid}
 fn provider() -> oauth.Provider {
   var p = openid.provider("https://slack.com")
   p.name = "slack"
-  p.auth = "post"
+  p.auth = oauth.Post
+  // Given when the app has "token rotation" on.
+  p.offline = oauth.AlwaysGiven
   // Its pages don't speak of PKCE for this. The nonce does the same here.
   p.pkce = false
   p

@@ -27,27 +27,49 @@ type Answer {
 
   fn user(self, error: String) -> oauth.User! {
     if error != "" {
-      let reason = error == "access_denied" ? "denied" : "refused"
-      return Unauthorized("oauth: the fake answered {addresses.quoted(error)}", {"reason": reason, "error": error})
+      let reason = error == oauth.AccessDenied.text() ? oauth.Denied : oauth.Refused
+      return Unauthorized("oauth: the fake answered {addresses.quoted(error)}", {"reason": reason.text(), "error": error})
     }
     self.person
   }
 }
 
-private fn name_of(provider: String) -> String {
+// The name that each provider's file gives it.
+fn name_of(site: oauth.Site) -> String {
+  match site {
+    Google -> "google"
+    GitHub -> "github"
+    Microsoft -> "microsoft"
+    Apple -> "apple"
+    Facebook -> "facebook"
+    GitLab -> "gitlab"
+    LinkedIn -> "linkedin"
+    Slack -> "slack"
+    Discord -> "discord"
+    Bitbucket -> "bitbucket"
+    X -> "x"
+    Okta -> "okta"
+    Auth0 -> "auth0"
+    Keycloak -> "keycloak"
+    Cognito -> "cognito"
+    Named(name) -> name
+  }
+}
+
+private fn kept_as(provider: String) -> String {
   "oauth.fake.{provider}"
 }
 
 fn set(provider: String, a: Answer) {
-  process.put(name_of(provider), json.encode_with_secrets(a))
+  process.put(kept_as(provider), json.encode_with_secrets(a))
 }
 
 fn stop(provider: String) {
-  process.remove(name_of(provider))
+  process.remove(kept_as(provider))
 }
 
 fn answer_for(provider: String) -> Answer? {
-  let found: Answer? = json.decode(process.get(name_of(provider)) ?? "")
+  let found: Answer? = json.decode(process.get(kept_as(provider)) ?? "")
   found
 }
 

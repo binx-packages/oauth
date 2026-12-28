@@ -11,6 +11,7 @@ import url
 // says in the message what the address is for.
 fn check(address: String, what: String, settings: oauth.Settings) -> ! {
   let u = url.parse(address) catch e {
+    // The text itself isn't shown: it could be a secret in the wrong place.
     return bad_setting("{what} isn't an address: {e.message}")
   }
   if u.user != "" or u.password != "" {
@@ -23,7 +24,7 @@ fn check(address: String, what: String, settings: oauth.Settings) -> ! {
     return
   }
   if u.scheme != "http" {
-    bad_setting("{what} starts with https://, and this is {shown(address)}")?
+    bad_setting("{what} must start with https://")?
   }
   if not is_here(u.host) and not settings.allow_http {
     bad_setting("{what}, {shown(address)}, isn't https://: whoever is on the way could read the codes and tokens")?
@@ -91,16 +92,16 @@ fn quoted(text: String) -> String {
 }
 
 fn bad_setting(what: String) -> ! {
-  return Invalid("oauth: {what}", {"reason": "settings"})
+  return Invalid("oauth: {what}", {"reason": oauth.WrongSetting.text()})
 }
 
-// The failure of a sign-in that isn't right. `reason` is one word, for the
-// program; the message is for its log.
-fn refuse(reason: String, what: String) -> ! {
-  return Unauthorized("oauth: {what}", {"reason": reason})
+// The failure of a sign-in that isn't right: the reason is for the program,
+// and the message for its log.
+fn refuse(reason: oauth.Reason, what: String) -> ! {
+  return Unauthorized("oauth: {what}", {"reason": reason.text()})
 }
 
 // The failure of a provider that doesn't answer, or answers nonsense.
 fn no_answer(what: String) -> ! {
-  return Unavailable("oauth: {what}", {"reason": "provider"})
+  return Unavailable("oauth: {what}", {"reason": oauth.ProviderDown.text()})
 }

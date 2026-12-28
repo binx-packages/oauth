@@ -33,7 +33,7 @@ fn test_the_same_answers_as_go() -> ! {
   let p = oauth.Provider(name: "sso", endpoints: about, openid: true, profile: fn(_v) -> oauth.User! { oauth.User(id: "1") })
   let c = (
     oauth
-    .custom(p, "shop", "", "https://shop.example/back")
+    .custom(p, oauth.App(id: "shop", secret: "", back: "https://shop.example/back"))
     .with_settings(oauth.Settings(clock: THEN, leeway_seconds: 0))
   )
   let known = metadata.find(c.box, c.settings)

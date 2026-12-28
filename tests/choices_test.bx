@@ -1,0 +1,334 @@
+/*
+  What is chosen from a list and not written as text, and the three texts of
+  an App, which are easy to put in each other's place.
+*/
+
+import http
+import jwt
+import oauth
+import tests.{sso}
+import url
+
+private fn app(id: String, secret: String, back: String) -> oauth.App {
+  oauth.App(id: id, secret: secret, back: back)
+}
+
+private fn ready(c: oauth.Client) -> String {
+  match c.key(sso.APP_KEY).ready() {
+    ok -> "ready"
+    err(e) -> "{oauth.reason(e).text()}: {e.message}"
+  }
+}
+
+// What the page where people sign in is asked.
+private fn asked(c: oauth.Client) -> url.Url! {
+  url.parse(c.key(sso.APP_KEY).begin("/", "")?.address)
+}
+
+// ================================================================ in each other's place
+
+let ID = "1234987819200.apps.googleusercontent.com"
+let SECRET = "for-tests-only-the-secret"
+let BACK = "https://shop.example/auth/github/callback"
+
+fn test_the_three_texts_in_the_wrong_places() {
+  assert_eq(ready(oauth.github(app("Iv1", SECRET, BACK))), "ready")
+
+  // Every other order is noticed, and the secret is never in the message.
+  let orders = [
+    app("Iv1", BACK, SECRET),
+    app(SECRET, BACK, "Iv1"),
+    app(BACK, "Iv1", SECRET),
+    app(BACK, SECRET, "Iv1"),
+    app(BACK, SECRET, "Iv1:x"),
+    app("Iv1", BACK, BACK)
+  ]
+  for a in orders {
+    let said = ready(oauth.github(a))
+    sso.has(said, "settings: ")
+    sso.has(said, "in each other's places")
+    assert(not said.contains(SECRET))
+  }
+
+  // Two of them left out, and a secret with a `:` in it, read as an address.
+  for back in ["", SECRET, "for-tests-only:secret", "for://tests-only-secret"] {
+    let said = ready(oauth.github(app("Iv1", "x", back)))
+    sso.has(said, "the address the visitor comes back to")
+    assert(back == "" or not said.contains(back))
+  }
+
+  // Some providers know programs by an address (IndieAuth).
+  assert_eq(ready(oauth.github(app("https://shop.example/", "", BACK))), "ready")
+}
+
+fn test_the_id_and_the_secret_of_google_and_microsoft() {
+  let swapped = ready(oauth.google(app(SECRET, ID, BACK)))
+  sso.has(swapped, "the secret is a client id of Google")
+  assert(not swapped.contains(SECRET))
+
+  // Microsoft shows the secret's id beside its value.
+  let name = "ABCDEF01-2222-3333-4444-555555555555"
+  sso.has(ready(oauth.microsoft(oauth.AnyCompany, app(name, name, BACK))), "copy the secret's value")
+  for word in ["common", "organizations", "consumers"] {
+    sso.has(ready(oauth.microsoft(oauth.Tenant(word), app(name, SECRET, BACK))), "a tenant is the id of your company")
+  }
+  for bad in ["", "a/b"] {
+    sso.has(ready(oauth.microsoft(oauth.Tenant(bad), app(name, SECRET, BACK))), "the tenant is the id of your company")
+  }
+}
+
+// ================================================================ scopes
+
+type Written {
+  scope: oauth.Scope
+  text: String
+}
+
+// Every text, as the providers' pages wrote it on 2026-12-27.
+fn test_the_texts_of_the_scopes() {
+  let google = "https://www.googleapis.com/auth/"
+  let all = [
+    Written(oauth.OpenId, "openid"),
+    Written(oauth.Email, "email"),
+    Written(oauth.Profile, "profile"),
+    Written(oauth.Phone, "phone"),
+    Written(oauth.Address, "address"),
+    Written(oauth.GoogleCalendar, "{google}calendar"),
+    Written(oauth.GoogleCalendarRead, "{google}calendar.readonly"),
+    Written(oauth.GoogleContactsRead, "{google}contacts.readonly"),
+    Written(oauth.GoogleDocs, "{google}documents"),
+    Written(oauth.GoogleDriveFiles, "{google}drive.file"),
+    Written(oauth.GoogleDriveRead, "{google}drive.readonly"),
+    Written(oauth.GoogleMailRead, "{google}gmail.readonly"),
+    Written(oauth.GoogleMailSend, "{google}gmail.send"),
+    Written(oauth.GoogleSheets, "{google}spreadsheets"),
+    Written(oauth.GoogleSheetsRead, "{google}spreadsheets.readonly"),
+    Written(oauth.GoogleTasks, "{google}tasks"),
+    Written(oauth.GoogleYouTubeRead, "{google}youtube.readonly"),
+    Written(oauth.GitHubGists, "gist"),
+    Written(oauth.GitHubNotifications, "notifications"),
+    Written(oauth.GitHubOrganizationsRead, "read:org"),
+    Written(oauth.GitHubPackagesRead, "read:packages"),
+    Written(oauth.GitHubPublicRepositories, "public_repo"),
+    Written(oauth.GitHubRepositories, "repo"),
+    Written(oauth.GitHubUserEmail, "user:email"),
+    Written(oauth.GitHubUserRead, "read:user"),
+    Written(oauth.MicrosoftCalendars, "Calendars.ReadWrite"),
+    Written(oauth.MicrosoftCalendarsRead, "Calendars.Read"),
+    Written(oauth.MicrosoftContactsRead, "Contacts.Read"),
+    Written(oauth.MicrosoftFiles, "Files.ReadWrite"),
+    Written(oauth.MicrosoftFilesRead, "Files.Read"),
+    Written(oauth.MicrosoftMailRead, "Mail.Read"),
+    Written(oauth.MicrosoftMailSend, "Mail.Send"),
+    Written(oauth.MicrosoftUserRead, "User.Read"),
+    Written(oauth.AppleName, "name"),
+    Written(oauth.FacebookFriends, "user_friends"),
+    Written(oauth.FacebookPages, "pages_show_list"),
+    Written(oauth.FacebookProfile, "public_profile"),
+    Written(oauth.GitLabApi, "api"),
+    Written(oauth.GitLabApiRead, "read_api"),
+    Written(oauth.GitLabRepositories, "write_repository"),
+    Written(oauth.GitLabRepositoriesRead, "read_repository"),
+    Written(oauth.GitLabUserRead, "read_user"),
+    Written(oauth.LinkedInPost, "w_member_social"),
+    Written(oauth.DiscordConnections, "connections"),
+    Written(oauth.DiscordIdentify, "identify"),
+    Written(oauth.DiscordServerJoin, "guilds.join"),
+    Written(oauth.DiscordServerMember, "guilds.members.read"),
+    Written(oauth.DiscordServers, "guilds"),
+    Written(oauth.BitbucketAccount, "account"),
+    Written(oauth.BitbucketPullRequests, "pullrequest:write"),
+    Written(oauth.BitbucketPullRequestsRead, "pullrequest"),
+    Written(oauth.BitbucketRepositories, "repository:write"),
+    Written(oauth.BitbucketRepositoriesRead, "repository"),
+    Written(oauth.XBookmarksRead, "bookmark.read"),
+    Written(oauth.XFollowsRead, "follows.read"),
+    Written(oauth.XLikesRead, "like.read"),
+    Written(oauth.XListsRead, "list.read"),
+    Written(oauth.XMessagesRead, "dm.read"),
+    Written(oauth.XPostsRead, "tweet.read"),
+    Written(oauth.XPostsWrite, "tweet.write"),
+    Written(oauth.XUsersEmail, "users.email"),
+    Written(oauth.XUsersRead, "users.read"),
+    Written(oauth.OwnScope("stock:read"), "stock:read")
+  ]
+  for w in all {
+    assert_eq(w.scope.text(), w.text)
+  }
+}
+
+fn test_what_was_allowed() {
+  // Google and Microsoft answer with other names than they were asked with.
+  let google = oauth.Tokens(scope: "openid https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/calendar.readonly")
+  assert(google.has_scope(oauth.OpenId))
+  assert(google.has_scope(oauth.Email))
+  assert(google.has_scope(oauth.GoogleCalendarRead))
+  assert(not google.has_scope(oauth.Profile))
+  assert(not google.has_scope(oauth.GoogleCalendar))
+
+  let microsoft = oauth.Tokens(scope: "https://graph.microsoft.com/mail.read User.Read")
+  assert(microsoft.has_scope(oauth.MicrosoftMailRead))
+  assert(microsoft.has_scope(oauth.MicrosoftUserRead))
+  assert(not microsoft.has_scope(oauth.MicrosoftMailSend))
+
+  let known = oauth.Introspection(scope: "read write")
+  assert(known.has_scope(oauth.OwnScope("read")))
+  assert(not known.has_scope(oauth.OwnScope("rea")))
+}
+
+fn test_a_scope_that_is_not_one() {
+  let c = oauth.github(app("id", "", BACK))
+  for bad in ["", "openid email"] {
+    sso.has(ready(c.scope(oauth.OwnScope(bad))), "isn't a scope: give them one by one")
+  }
+}
+
+// "openid" written by hand must not turn off the check of the ID token.
+fn test_openid_by_another_name_is_checked_too() -> ! {
+  let s = sso.start(26551)
+  let c = s.client().scopes([oauth.OwnScope("openid")])
+  let b = c.begin("/", "")
+  assert(url.parse(b.address)?.query("nonce").sent())
+}
+
+// ================================================================ the page
+
+fn test_a_refresh_token_is_asked_in_each_ones_way() -> ! {
+  let github = asked(oauth.github(app("id", "", BACK)).offline())
+  assert_eq(github.query("scope").text(), "read:user user:email offline_access")
+  let x = asked(oauth.x(app("id", "", BACK)).offline().scopes([oauth.XUsersRead]))
+  assert_eq(x.query("scope").text(), "users.read offline.access")
+  let twice = asked(oauth.x(app("id", "", BACK)).offline().scope(oauth.OwnScope("offline.access")).scopes([oauth.OwnScope("offline.access")]))
+  assert_eq(twice.query("scope").text(), "offline.access")
+
+  // Nothing to ask, or nothing to get.
+  let discord = asked(oauth.discord(app("id", "", BACK)).offline())
+  assert_eq(discord.query("scope").text(), "identify email")
+  sso.has(ready(oauth.facebook(app("id", "", BACK)).offline()), "facebook gives no refresh tokens")
+
+  // Google wants it in the address of its page.
+  var p = oauth.github(app("id", "", BACK)).provider
+  p.offline = oauth.google(app("id", "", BACK)).provider.offline
+  let google = oauth.custom(p, app("id", "", BACK))
+  assert_eq(asked(google.offline())?.query("access_type").text(), "offline")
+  assert(not asked(google)?.query("access_type").sent())
+}
+
+fn test_the_account_and_the_company() -> ! {
+  assert_eq(asked(oauth.github(app("id", "", BACK)).hint("ana"))?.query("login").text(), "ana")
+  assert_eq(asked(oauth.x(app("id", "", BACK)).hint("ana"))?.query("login_hint").text(), "ana")
+  sso.has(ready(oauth.github(app("id", "", BACK)).company("shop.example")), "github doesn't say which company somebody is of")
+
+  var p = oauth.github(app("id", "", BACK)).provider
+  p.company_claim = "hd"
+  let c = oauth.custom(p, app("id", "", BACK)).company("shop.example")
+  assert_eq(asked(c)?.query("hd").text(), "shop.example")
+}
+
+fn test_prompts() -> ! {
+  let c = oauth.github(app("id", "", BACK))
+  assert_eq(asked(c.prompt(oauth.SignInAgain))?.query("prompt").text(), "login")
+  assert_eq(asked(c.prompt(oauth.NoPage))?.query("prompt").text(), "none")
+  sso.has(ready(c.prompt(oauth.NoPage).prompt(oauth.AskConsent)), "NoPage shows no page")
+}
+
+// ================================================================ why it went wrong
+
+private fn failed(fields: Map[String, String]) -> ! {
+  Unauthorized("x", fields)
+}
+
+fn test_reasons_and_refusals() {
+  match failed({"reason": "denied", "error": "access_denied"}) {
+    ok -> assert(false)
+    err(e) -> {
+      assert_eq(oauth.reason(e), oauth.Denied)
+      assert_eq(oauth.refusal(e), oauth.AccessDenied)
+    }
+  }
+
+  // Another package's error, and a word of the provider's own.
+  match failed({"error": "user_cancelled_login"}) {
+    ok -> assert(false)
+    err(e) -> {
+      assert_eq(oauth.reason(e), oauth.OtherReason)
+      assert_eq(oauth.refusal(e), oauth.OtherRefusal)
+    }
+  }
+}
+
+type Refused {
+  token: String
+  reason: oauth.Reason
+}
+
+// The words of the jwt package come through as they are.
+fn test_every_reason_of_jwt_is_known() -> ! {
+  let key = jwt.key("HS256", sso.CLIENT_SECRET)
+  let guard = jwt.guard(key).issuer("sso")
+  let t = jwt.claims({"a": 1}).expires_in(60)
+  let bad = [
+    Refused("x", oauth.Malformed),
+    Refused(t.sign(key)?, oauth.WrongIssuer),
+    Refused(t.issuer("sso").sign(jwt.key("HS256", "for-tests-only-another-secret-01")?)?, oauth.WrongSignature),
+    Refused(jwt.claims({"a": 1}).issuer("sso").never_expires().sign(key)?, oauth.NoExpiry),
+    Refused(jwt.claims({"exp": 1000}).issuer("sso").sign(key)?, oauth.Expired)
+  ]
+  for r in bad {
+    match guard.verify(r.token) {
+      ok(_) -> assert(false)
+      err(e) -> assert_eq(oauth.reason(e), r.reason)
+    }
+  }
+}
+
+// ================================================================ kinds of token
+
+fn test_the_kinds_of_token() {
+  for k in [oauth.AccessToken, oauth.RefreshToken, oauth.IdToken, oauth.Jwt, oauth.Saml1, oauth.Saml2, oauth.OwnKind("urn:x:own")] {
+    assert(oauth.Tokens(issued_type: k.text()).kind() == k)
+  }
+  assert(oauth.Tokens().kind() == oauth.AccessToken)
+  assert_eq(oauth.Saml2.text(), "urn:ietf:params:oauth:token-type:saml2")
+}
+
+// ================================================================ the providers' names
+
+type Known {
+  site: oauth.Site
+  client: oauth.Client
+}
+
+fn test_each_site_is_its_providers_name() {
+  let a = app("id", "", BACK)
+  let apple = oauth.AppleApp(id: "id", team: "T", key_id: "K", pem: "x", back: BACK)
+  let all = [
+    Known(oauth.Google, oauth.google(a)),
+    Known(oauth.GitHub, oauth.github(a)),
+    Known(oauth.Microsoft, oauth.microsoft(oauth.AnyAccount, a)),
+    Known(oauth.Apple, oauth.apple(apple)),
+    Known(oauth.Facebook, oauth.facebook(a)),
+    Known(oauth.GitLab, oauth.gitlab(a)),
+    Known(oauth.LinkedIn, oauth.linkedin(a)),
+    Known(oauth.Slack, oauth.slack(a)),
+    Known(oauth.Discord, oauth.discord(a)),
+    Known(oauth.Bitbucket, oauth.bitbucket(a)),
+    Known(oauth.X, oauth.x(a)),
+    Known(oauth.Okta, oauth.okta("https://shop.okta.com", a)),
+    Known(oauth.Auth0, oauth.auth0("shop.ca.auth0.com", a)),
+    Known(oauth.Keycloak, oauth.keycloak("https://sso.shop.example/realms/shop", a)),
+    Known(oauth.Cognito, oauth.cognito("ca-central-1_AbCdEf123", a)),
+    Known(oauth.Named("staff"), oauth.github(a).named("staff"))
+  ]
+  for k in all {
+    assert_eq(k.site.text(), k.client.provider.name)
+    oauth.fake(k.site, oauth.User(id: "7"))
+    let c = k.client.key(sso.APP_KEY)
+    let app = http.routes().get("/in", c.redirect).get("/auth/github/callback", c.callback(fn(_req, u) => http.text("{u.key()} {u.is_from(k.site)}"))).post("/auth/github/callback", c.callback(fn(_req, u) => http.text(u.key())))
+    if k.site != oauth.Apple {
+      assert_eq(oauth.visit(app, "/in").body, "{k.site.text()}:7 true")
+    }
+    oauth.stop_faking(k.site)
+    c.close()
+  }
+}

@@ -76,7 +76,7 @@ type Sso {
 
   // A client of this provider, as a shop would make it.
   fn client(self) -> oauth.Client {
-    oauth.openid(self.url(""), ID, CLIENT_SECRET, BACK).named("sso").key(APP_KEY)
+    oauth.openid(self.url(""), oauth.App(id: ID, secret: CLIENT_SECRET, back: BACK)).named("sso").key(APP_KEY)
   }
 
   // The claims of a good ID token, signed with the provider's key.

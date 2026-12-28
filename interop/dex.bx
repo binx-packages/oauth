@@ -39,7 +39,7 @@ private fn whole(to: String) -> String {
 }
 
 fn main() -> ! {
-  let c = oauth.openid(ISSUER, "shop", CLIENT_SECRET, BACK).named("dex").scope("offline_access").key(oauth.new_key())
+  let c = oauth.openid(ISSUER, oauth.App(id: "shop", secret: CLIENT_SECRET, back: BACK)).named("dex").offline().key(oauth.new_key())
   let app = http.routes().get("/auth/dex", c.redirect).get("/auth/dex/callback", c.callback(done))
 
   let begun = app.answer(http.incoming("GET", "/auth/dex?next=/orders"))
@@ -68,7 +68,7 @@ fn main() -> ! {
   print("introspection")
 
   // An ID token for another program.
-  let other = oauth.openid(ISSUER, "another", CLIENT_SECRET, BACK).key(oauth.new_key())
+  let other = oauth.openid(ISSUER, oauth.App(id: "another", secret: CLIENT_SECRET, back: BACK)).key(oauth.new_key())
   match other.user_of(u.tokens.id_token, "") {
     ok(_) -> assert(false)
     err(e) -> assert_eq(e.fields["reason"] ?? "", "audience")
@@ -76,7 +76,7 @@ fn main() -> ! {
   print("a token for another program is refused")
 
   // A device without a keyboard.
-  let kiosk = oauth.openid(ISSUER, "kiosk", "", BACK).key(oauth.new_key())
+  let kiosk = oauth.openid(ISSUER, oauth.App(id: "kiosk", secret: "", back: BACK)).key(oauth.new_key())
   let d = kiosk.device()
   assert_eq(kiosk.poll(d)?.tokens, none)
   let typed = http.without_redirecting().with_form({"user_code": d.code}).send("POST", "{ISSUER}/device/auth/verify_code")

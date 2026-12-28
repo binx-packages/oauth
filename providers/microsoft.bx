@@ -10,13 +10,41 @@ import providers.{openid}
 // The tenant of personal accounts (Outlook, Xbox).
 let PERSONAL = "9188040d-6c67-4c5b-b112-36a304b66dad"
 
-fn provider(tenant: String) -> oauth.Provider {
-  var p = openid.provider("https://login.microsoftonline.com/{tenant}/v2.0")
+fn provider(accounts: oauth.Accounts) -> oauth.Provider {
+  var p = openid.provider("https://login.microsoftonline.com/{tenant(accounts)}/v2.0")
   p.name = "microsoft"
   p.token_audience = true
   p.profile = profile_of
-  p.issuer_check = fn(issuer, t) => is_from(tenant, issuer, t)
+  p.issuer_check = fn(issuer, t) => is_from(accounts, issuer, t)
+  p.check_app = fn(app) => check_app(accounts, app)
   p
+}
+
+// Whose accounts, as its address says it.
+fn tenant(accounts: oauth.Accounts) -> String {
+  match accounts {
+    Tenant(id) -> id
+    AnyCompany -> "organizations"
+    PersonalOnly -> "consumers"
+    AnyAccount -> "common"
+  }
+}
+
+fn check_app(accounts: oauth.Accounts, app: oauth.App) -> String {
+  match accounts {
+    Tenant(id) -> {
+      if id == "common" or id == "organizations" or id == "consumers" {
+        return "a tenant is the id of your company: for more people there are AnyAccount, AnyCompany and PersonalOnly"
+      }
+      if id == "" or id.contains("/") {
+        return "the tenant is the id of your company, on the page of your app at Microsoft"
+      }
+    }
+    _ -> {}
+  }
+  // Its website shows an id and a value for each secret, and only the value
+  // is the secret. An app's id looks like that id.
+  is_id(app.secret.lower()) ? "the secret is an id: copy the secret's value, beside its id on Microsoft's website" : ""
 }
 
 /*
@@ -24,14 +52,14 @@ fn provider(tenant: String) -> oauth.Provider {
   company's id goes: ".../\{tenantid}/v2.0". The token says which company in
   `tid`, and its issuer must be that company's.
 */
-fn is_from(tenant: String, issuer: String, t: jwt.Token) -> Bool {
+fn is_from(accounts: oauth.Accounts, issuer: String, t: jwt.Token) -> Bool {
   let company = t.text("tid")
   if not is_id(company) or t.issuer != issuer.replace("\{tenantid\}", company) {
     return false
   }
-  match tenant {
-    "organizations" -> company != PERSONAL
-    "consumers" -> company == PERSONAL
+  match accounts {
+    AnyCompany -> company != PERSONAL
+    PersonalOnly -> company == PERSONAL
     _ -> true
   }
 }
