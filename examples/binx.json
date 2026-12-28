@@ -1,0 +1,10 @@
+{
+  "name": "oauth_examples",
+  "dependencies": {
+    "oauth": ".."
+  },
+  "permissions": {
+    "oauth": ["network"],
+    "jwks": ["network"]
+  }
+}

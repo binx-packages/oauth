@@ -1,0 +1,89 @@
+/*
+  Signing in with a real server: Dex (github.com/dexidp/dex), started by
+  run.sh. Each line it prints is something that was checked.
+*/
+
+import http
+import oauth
+import time
+import url
+
+let ISSUER = "http://127.0.0.1:26600/dex"
+let CLIENT_SECRET = "for-tests-only-shop-secret"
+let BACK = "http://localhost:8080/auth/dex/callback"
+
+private fn done(_req: http.Request, u: oauth.User) -> http.Response! {
+  http.text("{u.key()}|{u.name}|{u.email}|{u.next}")
+}
+
+// Follows the provider's pages, with its cookies, until it sends the visitor
+// back to `stop`.
+private fn follow(start: String, stop: String) -> String! {
+  var at = whole(start)
+  for _i in 0..10 {
+    if at.starts_with(stop) {
+      return at
+    }
+    let page = http.without_redirecting().get(at)
+    let to = page.header_of("Location") ?? ""
+    if to == "" {
+      return error("{at} answered {page.code}: {page.body.slice(0, page.body.len() < 300 ? page.body.len() : 300)}")
+    }
+    at = whole(to)
+  }
+  error("too many pages")
+}
+
+private fn whole(to: String) -> String {
+  to.starts_with("/") ? "http://127.0.0.1:26600{to}" : to
+}
+
+fn main() -> ! {
+  let c = oauth.openid(ISSUER, "shop", CLIENT_SECRET, BACK).named("dex").scope("offline_access").key(oauth.new_key())
+  let app = http.routes().get("/auth/dex", c.redirect).get("/auth/dex/callback", c.callback(done))
+
+  let begun = app.answer(http.incoming("GET", "/auth/dex?next=/orders"))
+  let cookie = (begun.header_of("Set-Cookie") ?? "").split(";").first() ?? ""
+  let back = url.parse(follow(begun.header_of("Location") ?? "", BACK)?)
+  let answer = http.incoming("GET", "/auth/dex/callback?{back.query_string}").with_header("Cookie", cookie)
+  let res = app.answer(answer)
+  assert(res.body.ends_with("|Kilgore Trout|kilgore@kilgore.trout|/orders"), res.body)
+  print("signed in with PKCE and a nonce: {res.body}")
+
+  // The same answer again.
+  assert_eq(app.answer(answer).code, 401)
+  print("the same code twice is refused")
+
+  // The tokens: the profile, a renewal, and what the token is.
+  let b = c.begin("/", "")
+  let u = c.finish(b.saved, url.parse(follow(b.address, BACK)?)?.query_string)
+  assert_eq(c.profile(u.tokens)?.name, "Kilgore Trout")
+  let new = c.refresh(u.tokens)
+  assert(new.access_token != u.tokens.access_token)
+  print("the profile and a renewed token")
+  let i = c.introspect(new.access_token)
+  assert(i.active)
+  assert_eq(i.subject, u.id)
+  assert(not c.introspect("not-a-token")?.active)
+  print("introspection")
+
+  // An ID token for another program.
+  let other = oauth.openid(ISSUER, "another", CLIENT_SECRET, BACK).key(oauth.new_key())
+  match other.user_of(u.tokens.id_token, "") {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "audience")
+  }
+  print("a token for another program is refused")
+
+  // A device without a keyboard.
+  let kiosk = oauth.openid(ISSUER, "kiosk", "", BACK).key(oauth.new_key())
+  let d = kiosk.device()
+  assert_eq(kiosk.poll(d)?.tokens, none)
+  let typed = http.without_redirecting().with_form({"user_code": d.code}).send("POST", "{ISSUER}/device/auth/verify_code")
+  let page = http.get(follow(typed.header_of("Location") ?? "", "{ISSUER}/device/callback")?)
+  assert_eq(page.code, 200)
+  time.sleep(d.wait_seconds * 1000)
+  let t = kiosk.wait_for(d)
+  assert_eq(kiosk.profile(t)?.name, "Kilgore Trout")
+  print("a device signed in")
+}

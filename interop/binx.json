@@ -1,0 +1,11 @@
+{
+  "name": "oauth_interop",
+  "dependencies": {
+    "oauth": "..",
+    "jwt": "github.com/binx-packages/jwt@0.1.0"
+  },
+  "permissions": {
+    "oauth": ["network"],
+    "jwks": ["network"]
+  }
+}

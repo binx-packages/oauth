@@ -1,0 +1,68 @@
+/*
+  What Dex doesn't have, with Keycloak, started by run.sh: each way for a
+  program to prove who it is, pushed requests, an exchange, and a token taken
+  back. Nobody signs in here: that would need a password.
+*/
+
+import fs
+import http
+import jwt
+import oauth
+import os
+
+let REALM = "http://127.0.0.1:26601/realms/shop"
+let BACK = "http://localhost:8080/auth/keycloak/callback"
+
+private fn program(id: String, client_secret: String) -> oauth.Client {
+  oauth.keycloak(REALM, id, client_secret, BACK).key(oauth.new_key())
+}
+
+fn main() -> ! {
+  let folder = os.args().first() ?? "."
+  let shop = program("shop", "for-tests-only-shop-secret")
+  let key = jwt.key("ES256", fs.read("{folder}/key.pem")?)?.named("interop")
+
+  let own = shop.scopes([]).own_tokens()
+  let _ = shop.auth("post").scopes([]).own_tokens()?
+  print("its own token, with basic and with post")
+  let _ = program("signed", "").sign_with(key).scopes([]).own_tokens()?
+  print("private_key_jwt")
+  let _ = program("shared", "for-tests-only-shared-secret-0123456789").auth("client_secret_jwt").scopes([]).own_tokens()?
+  print("client_secret_jwt")
+
+  match program("shop", "a-wrong-one").scopes([]).own_tokens() {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "refused")
+  }
+  print("a wrong secret is refused")
+
+  // The page where people sign in takes the pushed request, and doesn't take
+  // one with another address to return to.
+  let b = shop.pushed().begin("/", "")
+  assert(b.address.contains("request_uri=urn"), b.address)
+  let to = http.without_redirecting().get(b.address)?.header_of("Location") ?? ""
+  assert(to.starts_with("{REALM}/login-actions/"), to)
+  let moved = oauth.keycloak(REALM, "shop", "for-tests-only-shop-secret", "http://localhost:8080/evil").key(oauth.new_key())
+  match moved.pushed().begin("/", "") {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "refused")
+  }
+  print("a pushed request, and one with a changed return address refused")
+
+  // An API gets a token for another one, with the shop's.
+  let stock = program("stock", "for-tests-only-stock-secret").scopes([])
+  let new = stock.exchange(oauth.Exchange(token: own.access_token))
+  assert(new.access_token != own.access_token)
+  assert_eq(new.issued_type, "urn:ietf:params:oauth:token-type:access_token")
+  print("a token exchange")
+
+  assert(shop.introspect(own.access_token)?.active)
+  shop.revoke(own)
+  assert(not shop.introspect(own.access_token)?.active)
+  print("introspection, before and after a revocation")
+
+  let out = shop.logout(oauth.Tokens(), "http://localhost:8080/")
+  let bye = http.without_redirecting().get(out.header_of("Location") ?? "")
+  assert_eq(bye.header_of("Location"), "http://localhost:8080/")
+  print("signing out there, and the way back")
+}

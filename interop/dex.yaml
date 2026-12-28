@@ -1,0 +1,29 @@
+# Dex for the tests in dex.bx: one person signs in without a password, at a
+# connector made for tests. Nothing here is a real secret.
+issuer: http://127.0.0.1:26600/dex
+storage:
+  type: memory
+web:
+  http: 0.0.0.0:5556
+oauth2:
+  skipApprovalScreen: true
+  grantTypes:
+    - authorization_code
+    - refresh_token
+    - urn:ietf:params:oauth:grant-type:device_code
+    - urn:ietf:params:oauth:grant-type:token-exchange
+connectors:
+  - type: mockCallback
+    id: mock
+    name: Mock
+staticClients:
+  - id: shop
+    name: Shop
+    secret: for-tests-only-shop-secret
+    redirectURIs:
+      - http://localhost:8080/auth/dex/callback
+  - id: kiosk
+    name: Kiosk
+    public: true
+    redirectURIs:
+      - /device/callback

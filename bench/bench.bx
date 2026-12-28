@@ -1,0 +1,74 @@
+/*
+  The BinX side of the speed table: see run.sh. data/tokens.txt has the keys
+  on its first line, then a token of each algorithm.
+*/
+
+import fs
+import http
+import oauth
+import time
+
+let ISSUER = "https://sso.shop.example"
+
+// What a check of ID tokens says of the same token, `n` times.
+private fn check(c: oauth.Client, name: String, token: String, n: Int) {
+  let start = time.now()
+  var good = 0
+  for _i in 0..n {
+    match c.user_of(token, "the-nonce-of-this-sign-in") {
+      ok(_) -> good += 1
+      err(_) -> {}
+    }
+  }
+  told(name, start, n, good)
+}
+
+private fn told(name: String, start: time.Time, n: Int, answer: Int) {
+  print("{name} {start.since().ns / n} {answer}")
+}
+
+private fn read_tokens(f: oauth.Fresh, n: Int, done: Channel[Int]) {
+  var good = 0
+  for _i in 0..n {
+    good += (f.token() catch "") == "access-for-tests" ? 1 : 0
+  }
+  done.send(good)
+}
+
+private fn readers(name: String, f: oauth.Fresh, processes: Int, n: Int) {
+  let done: Channel[Int] = channel()
+  let start = time.now()
+  for _i in 0..processes {
+    spawn read_tokens(f, n / processes, done)
+  }
+  var good = 0
+  for _i in 0..processes {
+    good += done.receive() ?? 0
+  }
+  told(name, start, n, good)
+}
+
+fn main() -> ! {
+  let lines = fs.read("data/tokens.txt")?.trim().split("\n")
+  http.fake({"sso.shop.example/keys": http.Response(200, "application/json", lines[0], [])})
+  let e = oauth.Endpoints(issuer: ISSUER, authorization: "{ISSUER}/authorize", token: "{ISSUER}/token", keys: "{ISSUER}/keys", algorithms: ["RS256", "ES256"])
+  let p = oauth.Provider(name: "sso", endpoints: e, scopes: ["openid", "email"], openid: true, profile: fn(_v) -> oauth.User! { oauth.User() })
+  let c = oauth.custom(p, "shop", "for-tests-only-shop-secret", "https://shop.example/back").key("for-tests-only-a-key-of-the-shop-0123456789")
+
+  // Once before the clock starts: the keys are fetched then.
+  let _ = c.user_of(lines[1], "the-nonce-of-this-sign-in")?
+  check(c, "id_token_RS256", lines[1], 5000)
+  check(c, "id_token_ES256", lines[2], 5000)
+
+  let start = time.now()
+  var good = 0
+  for _i in 0..20_000 {
+    let b = c.begin("/orders", "")
+    good += b.address.contains("&code_challenge_method=S256") and b.saved.len() > 300 ? 1 : 0
+  }
+  told("begin", start, 20_000, good)
+
+  let f = c.fresh(oauth.Tokens(access_token: "access-for-tests", expires_at: time.now().unix() + 3600), fn(_t) -> ! {})
+  readers("fresh_1_reader", f, 1, 400_000)
+  readers("fresh_100_readers", f, 100, 400_000)
+}

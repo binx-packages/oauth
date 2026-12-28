@@ -1,0 +1,16 @@
+[package]
+name = "bench-rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# The work of bench/bench.bx with Rust's openidconnect, which has the oauth2
+# crate in it. It has nothing that keeps a token fresh.
+[dependencies]
+aes-gcm = "0.10"
+base64 = "0.22"
+openidconnect = { version = "4", default-features = false }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3

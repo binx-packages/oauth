@@ -1,0 +1,119 @@
+/*
+  shop.bx: a Montreal shop where people sign in with GitHub or Google.
+
+    binx run shop.bx          shows two people signing in, with pretend
+                              providers: nothing to register, no network
+
+    GITHUB_ID=... GITHUB_SECRET=... APP_KEY=... binx run shop.bx serve
+                              the real thing, on http://localhost:28471
+                              Return address to give GitHub:
+                              http://localhost:28471/auth/github/callback
+*/
+
+import base64
+import crypto
+import env
+import http
+import oauth
+import os
+import sqlite
+
+let HOME = "http://localhost:28471"
+
+// `people` are your accounts. `sign_ins` says which account each GitHub or
+// Google person has: one account can have both.
+let TABLES = """
+  create table people (id integer primary key, name text not null, email text unique);
+  create table sign_ins (who text primary key, person_id integer not null);
+  create table sessions (id text primary key, person_id integer not null);
+"""
+
+// ================================================================ accounts
+
+// The account of who signed in: the one they had, the one with the same
+// address, or a new one.
+private fn account(db: sqlite.Conn, user: oauth.User) -> Int! {
+  let known = db.query("select person_id from sign_ins where who = {user.key()}")
+  if known.len() > 0 {
+    return known[0].int("person_id") ?? 0
+  }
+
+  // `user.email` is "" unless the provider checked it, so a stranger can't
+  // take somebody's account by writing that address in a profile.
+  var id = 0
+  if user.email != "" {
+    for row in db.query("select id from people where email = {user.email}") {
+      id = row.int("id") ?? 0
+    }
+  }
+  if id == 0 {
+    let email: String? = user.email == "" ? none : user.email
+    let made = db.one("insert into people (name, email) values ({user.name}, {email}) returning id")
+    id = made.int("id") ?? 0
+  }
+  db.exec("insert into sign_ins (who, person_id) values ({user.key()}, {id})")
+  id
+}
+
+// ================================================================ routes
+
+// Called with who it is, once everything was checked. A new session each
+// time: one from before the sign-in could be known to somebody else.
+private fn signed_in(db: sqlite.Conn, user: oauth.User) -> http.Response! {
+  let session = base64.url_encode(crypto.random_bytes(32))
+  let id = account(db, user)
+  db.exec("insert into sessions (id, person_id) values ({session}, {id})")
+  http.redirect_away(user.next).set_cookie(http.Cookie(name: "session", value: session, seconds: 86400, secure: false))
+}
+
+private fn orders(db: sqlite.Conn, req: http.Request) -> http.Response! {
+  let session = req.cookie("session").text() ?? ""
+  let found = db.query("select id, name from people where id = (select person_id from sessions where id = {session})")
+  if found.len() == 0 {
+    return http.redirect("/auth/github?next=/orders")
+  }
+  http.text("Orders of {found[0].string("name") ?? ""}, account {found[0].int("id") ?? 0}")
+}
+
+private fn routes(db: sqlite.Conn, social: oauth.Providers) -> http.Routes {
+  http
+    .routes()
+    .get('/auth/{provider}', social.redirect)
+    .get('/auth/{provider}/callback', social.callback(fn(_req, user) => signed_in(db, user)))
+    .get("/orders", fn(req) => orders(db, req))
+}
+
+// ================================================================ with pretend providers
+
+private fn show(db: sqlite.Conn, app: http.Routes, provider: String, user: oauth.User) -> ! {
+  oauth.fake(provider, user)
+  let res = oauth.visit(app, "/auth/{provider}?next=/orders")
+  let cookie = (res.header_of("Set-Cookie") ?? "").split(";").first() ?? ""
+  let page = app.answer(http.incoming("GET", "/orders").with_header("Cookie", cookie))
+  let all = db.one("select count(*) as n from people")
+  print("{provider}, {user.email == "" ? "no checked address" : user.email}: {page.body} ({all.int("n") ?? 0} accounts)")
+}
+
+fn main() -> ! {
+  let key = env.get("APP_KEY") ?? oauth.new_key()
+  let github = oauth.github(env.get("GITHUB_ID") ?? "id", env.get("GITHUB_SECRET") ?? "", "{HOME}/auth/github/callback")
+  let google = oauth.google(env.get("GOOGLE_ID") ?? "id", env.get("GOOGLE_SECRET") ?? "", "{HOME}/auth/google/callback")
+  let log = fn(e: Error) { print("sign-in: {e.message}") }
+  let social = oauth.any([github.key(key).log(log), google.key(key).log(log)])
+
+  let db = sqlite.open(":memory:")
+  db.run(TABLES)
+  let app = routes(db, social)
+
+  if (os.args().first() ?? "") == "serve" {
+    print("{HOME}/orders")
+    app.serve(28471)
+    return
+  }
+
+  show(db, app, "github", oauth.User(id: "583231", name: "Ana Tremblay", email: "ana@example.com"))
+  // The same address, checked by Google too: the same account.
+  show(db, app, "google", oauth.User(id: "1137", name: "Ana T.", email: "ana@example.com"))
+  // Somebody who only says it's their address: another account.
+  show(db, app, "github", oauth.User(id: "666", name: "Not Ana", claimed_email: "ana@example.com"))
+}
