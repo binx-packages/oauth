@@ -18,12 +18,11 @@ fn signed_in(_req: http.Request, user: oauth.User) -> http.Response! {
 }
 
 fn main() -> ! {
-  let google = (
-    oauth
-      .google(env.get("GOOGLE_ID") ?? "", env.get("GOOGLE_SECRET") ?? "", "https://shop.example/auth/google/callback")
-      .key(env.get("APP_KEY") ?? "")
-  )
-  // A setting that's missing or wrong stops the program here.
+  // GOOGLE_ID, GOOGLE_SECRET and GOOGLE_BACK, from the environment.
+  let app = env.settings(oauth.App, "GOOGLE_")
+  let google = oauth.google(app).key(env.get("APP_KEY") ?? "")
+
+  // A setting that's wrong stops the program here.
   google.ready()
   http
     .routes()
@@ -36,6 +35,7 @@ fn main() -> ! {
 - **15 providers by name**, each giving the same simple user, and any other from its address.
 - **The safe way is the default.** The state, PKCE, the nonce and the ID token are always checked. You can't turn them off by mistake, and there's nothing to remember.
 - **No sessions needed.** What must travel between the two requests goes in an encrypted cookie, or in your own storage.
+- **Nothing to remember by heart.** Scopes, prompts, reasons: they're enums, so your editor offers them.
 - **An address nobody checked isn't an address.** `user.email` is empty unless the provider says it's verified.
 - **A token kept fresh**: 200 processes ask at the same moment, the provider is asked once.
 - **A pretend provider** for your own tests, with no network.
@@ -66,9 +66,19 @@ fn main() -> ! {
 
 ## Two routes
 
-1. You register your program with the provider, on its website. It gives you a client id and a secret. You give it the **return address**, such as `https://shop.example/auth/google/callback`.
+1. You register your program with the provider, on its website. It gives you a client id and a secret. You give it the **return address**, such as `https://shop.example/auth/google/callback`. The three together are an `oauth.App`.
 2. `google.redirect` sends the visitor to the provider.
 3. The provider sends them back to the return address with a code. `google.callback(signed_in)` checks everything, trades the code for tokens, reads the profile, and calls your function with a `User`.
+
+**The three texts of an App** come from the environment, as above: `env.settings` stops the program and names each one that's missing. Or write them, always with their names:
+
+```binx
+fn shop(secret: String) -> oauth.Client {
+  oauth.github(oauth.App(id: "Iv1.abc", secret: secret, back: "https://shop.example/auth/github/callback"))
+}
+```
+
+Three texts are easy to put in each other's place. `ready()` notices it, and says so without showing any of the three, because one of them is the secret.
 
 Make the client **once**, when the program starts: one process keeps the provider's addresses and keys. `google.ready()?` gets them at once, so that a wrong setting stops the program at the start and not at the first visitor. Leave it out if your program must start while the provider is down.
 
@@ -116,6 +126,7 @@ fn by_hand(c: oauth.Client, answer: String) -> oauth.User! {
 | `picture` | An `https` address, or `""`. |
 | `raw`, `read()` | Everything the provider said, as JSON text or as your own type: `let mine: Profile = user.read()?` |
 | `tokens` | To [call the provider's API](#tokens). |
+| `is_from(oauth.Google)` | Whether they signed in there. |
 | `provider`, `next`, `note` | `"google"`, and what the sign-in was begun with. |
 
 ## Accounts, and the trap of the email address
@@ -134,46 +145,65 @@ This package gives you the address in `user.email` **only when the provider says
 
 ## The providers
 
-| | Made with | Verified email | Notes |
-|---|---|---|---|
-| Google | `oauth.google(id, secret, back)` | yes | |
-| GitHub | `oauth.github(id, secret, back)` | yes | a company's own: `oauth.github_at(address, ...)` |
-| Microsoft | `oauth.microsoft(tenant, id, secret, back)` | not said | `tenant`: your company's id, `"organizations"`, `"consumers"` or `"common"` |
-| Apple | `oauth.apple(id, key, back)` | yes | see below |
-| Facebook | `oauth.facebook(id, secret, back)` | not said | another version of its API: `oauth.facebook_with("v24.0", ...)` |
-| GitLab | `oauth.gitlab(id, secret, back)` | yes | a company's own: `oauth.gitlab_at(address, ...)` |
-| LinkedIn | `oauth.linkedin(id, secret, back)` | yes | |
-| Slack | `oauth.slack(id, secret, back)` | yes | |
-| Discord | `oauth.discord(id, secret, back)` | yes | |
-| Bitbucket | `oauth.bitbucket(id, secret, back)` | yes | |
-| X | `oauth.x(id, secret, back)` | yes | only when your app there may ask for it |
-| Okta | `oauth.okta(address, id, secret, back)` | yes | |
-| Auth0 | `oauth.auth0(domain, id, secret, back)` | yes | |
-| Keycloak | `oauth.keycloak(realm_address, id, secret, back)` | yes | |
-| Amazon Cognito | `oauth.cognito(pool_id, id, secret, back)` | yes | |
-| any with OpenID Connect | `oauth.openid(address, id, secret, back)` | if it says so | |
-| any with OAuth alone | `oauth.server(address, id, secret, back)` | | tokens only: it can't say who somebody is |
+| | Made with | Verified email | Documentation read on | Notes |
+|---|---|---|---|---|
+| Google | `oauth.google(app)` | yes | [2026-12-27](https://developers.google.com/identity/openid-connect/openid-connect) |  |
+| GitHub | `oauth.github(app)` | yes | [2026-12-27](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/authorizing-oauth-apps) | a company's own: `oauth.github_at(address, app)` |
+| Microsoft | `oauth.microsoft(accounts, app)` | not said | [2026-12-27](https://learn.microsoft.com/en-us/entra/identity-platform/v2-protocols-oidc) | `accounts`: see below |
+| Apple | `oauth.apple(apple_app)` | yes | [2026-12-27](https://developer.apple.com/documentation/signinwithapplerestapi) | see below |
+| Facebook | `oauth.facebook(app)` | not said | [2026-12-27](https://developers.facebook.com/docs/facebook-login/guides/advanced/manual-flow) | version 27 of its API. Another one: `oauth.facebook_with("v26.0", app)` |
+| GitLab | `oauth.gitlab(app)` | yes | [2026-12-27](https://docs.gitlab.com/integration/openid_connect_provider/) | a company's own: `oauth.gitlab_at(address, app)` |
+| LinkedIn | `oauth.linkedin(app)` | yes | [2026-12-27](https://learn.microsoft.com/en-us/linkedin/consumer/integrations/self-serve/sign-in-with-linkedin-v2) |  |
+| Slack | `oauth.slack(app)` | yes | [2026-12-27](https://docs.slack.dev/authentication/sign-in-with-slack/) | for signing in only: Slack refuses other scopes beside these |
+| Discord | `oauth.discord(app)` | yes | [2026-12-27](https://docs.discord.com/developers/topics/oauth2) |  |
+| Bitbucket | `oauth.bitbucket(app)` | yes | [2026-12-27](https://support.atlassian.com/bitbucket-cloud/docs/use-oauth-on-bitbucket-cloud/) | choose "account" and "email" for your app there, or its page refuses |
+| X | `oauth.x(app)` | yes | [2026-12-27](https://docs.x.com/fundamentals/authentication/oauth-2-0/authorization-code) | the email only when your app there may ask for it |
+| Okta | `oauth.okta(address, app)` | yes | [2026-12-27](https://developer.okta.com/docs/api/openapi/okta-oauth/guides/overview) |  |
+| Auth0 | `oauth.auth0(domain, app)` | yes | [2026-12-27](https://auth0.com/docs/get-started/applications/configure-applications-with-oidc-discovery) |  |
+| Keycloak | `oauth.keycloak(realm_address, app)` | yes | [2026-12-27](https://www.keycloak.org/securing-apps/oidc-layers) |  |
+| Amazon Cognito | `oauth.cognito(pool_id, app)` | yes | [2026-12-27](https://docs.aws.amazon.com/cognito/latest/developerguide/federation-endpoints.html) |  |
+| any with OpenID Connect | `oauth.openid(address, app)` | if it says so | | |
+| any with OAuth alone | `oauth.server(address, app)` | | | tokens only: it can't say who somebody is |
 
-**What was tried.** The package signed in for real with Dex, and got tokens from a real Keycloak. **All the others were tested only against their documented answers and their public description pages**, because a real account is needed for more. So try yours before you count on it, and open an issue when something differs.
+**What was tried.** The package signed in for real with Dex, and got tokens from a real Keycloak. **All the others were tested only against their documented answers and their public description pages**, because a real account is needed for more. The date says when that documentation was read: a provider can change afterwards. So try yours before you count on it, and open an issue when something differs.
 
 **One company's Google accounts only:**
 
 ```binx
 fn staff(google: oauth.Client) -> oauth.Client {
-  google.with("hd", "shop.example").require_claim("hd", "shop.example")
+  google.company("shop.example")
 }
 ```
 
-The first is for the page, and a visitor can change it. The second is the check.
+Google's page shows only their accounts, and then the ID token is checked: a visitor can change what the page is asked, and not the token.
 
-**One company's Microsoft accounts only**: give your tenant's id, not `"common"`. With `"common"`, anybody with a Microsoft account gets in.
+**Whose Microsoft accounts?** You always say it:
 
-**Apple** has no secret to copy: the program signs one with the key file it gave you. And it answers with a form, so the second route is a `post`:
+```binx
+fn colleagues(app: oauth.App) -> oauth.Client {
+  oauth.microsoft(oauth.Tenant("11111111-2222-3333-4444-555555555555"), app)
+}
+```
+
+| | |
+|---|---|
+| `oauth.Tenant(id)` | your company's only, by its tenant's id |
+| `oauth.AnyCompany` | any company's |
+| `oauth.PersonalOnly` | personal ones, like Outlook's |
+| `oauth.AnyAccount` | anybody with a Microsoft account gets in |
+
+**Apple** has no secret to copy: the program signs one with the key file Apple gave you. So it has an App of its own, which `env.settings(oauth.AppleApp, "APPLE_")` reads too. And Apple answers with a form, so the second route is a `post`:
 
 ```binx
 fn with_apple(pem: String, app_key: String, signed_in: fn(http.Request, oauth.User) -> http.Response!) -> http.Routes {
-  let key = oauth.AppleKey(team: "TEAM123456", key_id: "KEY1234567", pem: pem)
-  let apple = oauth.apple("example.shop.web", key, "https://shop.example/auth/apple/callback").key(app_key)
+  let shop = oauth.AppleApp(
+    id: "example.shop.web",
+    team: "TEAM123456",
+    key_id: "KEY1234567",
+    pem: pem,
+    back: "https://shop.example/auth/apple/callback"
+  )
+  let apple = oauth.apple(shop).key(app_key)
   http
     .routes()
     .get("/auth/apple", apple.redirect)
@@ -197,14 +227,14 @@ fn read_bixi(v: oauth.Visit) -> oauth.User! {
   oauth.User(id: rider.number, name: rider.name, raw: me.encode())
 }
 
-fn bixi(client_secret: String) -> oauth.Client {
+fn bixi(app: oauth.App) -> oauth.Client {
   let provider = oauth.Provider(
     name: "bixi",
     endpoints: oauth.Endpoints(authorization: "https://bixi.example/sign-in", token: "https://bixi.example/token"),
-    scopes: ["profile"],
+    scopes: [oauth.OwnScope("trips")],
     profile: read_bixi
   )
-  oauth.custom(provider, "shop", client_secret, "https://shop.example/auth/bixi/callback")
+  oauth.custom(provider, app)
 }
 ```
 
@@ -261,23 +291,37 @@ The visitor gets a 401, "the sign-in didn't work: try again", or a 503 when the 
 fn with_log(google: oauth.Client) -> oauth.Client {
   google.log(fn(e) { print("sign-in: {e.message}") }).on_failure(fn(_req, e) {
     // The person changed their mind: no need to alarm them.
-    let why = (e.fields["reason"] ?? "") == "denied" ? "cancelled" : "failed"
+    let why = oauth.reason(e) == oauth.Denied ? "cancelled" : "failed"
     http.redirect("/sign-in?why={why}")
   })
 }
 ```
 
-`e.fields["reason"]` is a word for programs:
+`oauth.reason(e)` says why, for programs. Your editor offers them all; these are their families:
 
-| `reason` | |
+| `oauth.` | |
 |---|---|
-| `denied` | the person said no |
-| `no_sign_in`, `state`, `too_late`, `twice`, `code` | the answer isn't one this browser waits for: an old tab, cookies off, or somebody forged it |
-| `issuer`, `audience`, `azp`, `nonce`, `at_hash`, `signature`, `algorithm`, `key`, `type`, `expired`, `future`, `issued_at`, `no_expiry`, `subject`, `malformed`, `id_token` | a token that isn't good |
-| `too_old`, `claim` | your own `max_age` and `require_claim` |
-| `refused` | the provider said no: `e.fields["error"]` has its word |
-| `provider` | the provider doesn't answer, or answers nonsense |
-| `settings` | a mistake in your program: the visitor gets a 500 |
+| `Denied` | the person said no |
+| `NoSignIn`, `WrongState`, `OtherProvider`, `TooLate`, `SentTwice`, `NoCode`, `TooLarge` | the answer isn't one this browser waits for: an old tab, cookies off, or somebody forged it |
+| `WrongIssuer`, `WrongAudience`, `WrongNonce`, `WrongSignature`, `Expired` and the like | a token that isn't good |
+| `TooOld`, `WrongClaim` | your own `max_age`, `company` and `require_claim` |
+| `Refused` | the provider said no: `oauth.refusal(e)` has its word |
+| `NoRefreshToken`, `NotSealed` | tokens that can't be renewed, or opened |
+| `ProviderDown` | the provider doesn't answer, or answers nonsense |
+| `WrongSetting` | a mistake in your program: the visitor gets a 500 |
+
+`oauth.refusal(e)` is the provider's own word when it says no. The useful one is `InvalidGrant`: the refresh token isn't good any more, so the person must sign in again.
+
+```binx
+fn renewed(c: oauth.Client, old: oauth.Tokens) -> oauth.Tokens?! {
+  c.refresh(old) catch e {
+    if oauth.refusal(e) == oauth.InvalidGrant {
+      return none    // send them to the sign-in page
+    }
+    return e
+  }
+}
+```
 
 No message has a secret, a code or a token in it, even when the provider repeats one in its answer.
 
@@ -287,11 +331,15 @@ Each gives a new client, and changes nothing in the old one.
 
 | | |
 |---|---|
-| `.scope("calendar")` | one more thing to ask for |
-| `.scopes(["openid", "email"])` | these, instead of the provider's usual |
-| `.with("prompt", "select_account")` | one more value for the page where people sign in |
+| `.scope(oauth.GoogleCalendarRead)` | one more thing to ask for |
+| `.scopes([oauth.OpenId, oauth.Email])` | these, instead of the provider's usual |
+| `.offline()` | a [refresh token](#tokens) too |
+| `.prompt(oauth.ChooseAccount)` | let them choose another account. Also `SignInAgain`, `AskConsent` and `NoPage`. |
+| `.hint("ana@example.com")` | the account to sign in with, when you know it |
+| `.company("shop.example")` | Google: only the accounts of this company |
+| `.with("allow_signup", "false")` | one more value for the page where people sign in, as its provider names it |
 | `.max_age(300)` | the person must have typed their password in the last 5 minutes. `0`: now. For before something dangerous. |
-| `.require_claim("hd", "shop.example")` | a claim the ID token must have |
+| `.require_claim("team", "stock")` | a claim the ID token must have |
 | `.check(rule)` | your own check of the ID token: `fn(jwt.Token) -> !` |
 | `.trust_audience("our-phone-app")` | take tokens that are also for this other program of yours |
 | `.resource("https://api.shop.example")` | the API the tokens are for |
@@ -299,11 +347,13 @@ Each gives a new client, and changes nothing in the old one.
 | `.tokens_only()` | you want to call an API, and not to know who it is |
 | `.named("staff")` | another name for the provider |
 
+**Scopes** that people use most have a name that begins with their provider: `GoogleCalendarRead`, `GitHubRepositories`, `MicrosoftMailRead`, `DiscordServers`. Each text was read in the provider's documentation. The person's name and email address are always asked for. For all the others, write the provider's own text: `.scope(oauth.OwnScope("https://www.googleapis.com/auth/calendar.events"))`.
+
 **A phone's app, or Google's button in a page**, gives you an ID token directly. `google.user_of(id_token, nonce)?` checks it and gives the user. Never take an **access** token for that: it doesn't say which program it was made for, so another program's would open accounts in yours.
 
 ## Tokens
 
-`user.tokens` has `access_token`, `refresh_token`, `id_token`, `expires_at`, `scope`, and `expired()`, `scopes()`, `has_scope("repo")`. The person may allow less than you asked: look at `has_scope`.
+`user.tokens` has `access_token`, `refresh_token`, `id_token`, `expires_at`, `scope`, and `expired()`, `scopes()`, `has_scope(oauth.GitHubRepositories)`. The person may allow less than you asked: look at `has_scope`.
 
 They open somebody's account at the provider. `json.encode` and the logs leave them out. To keep them in a database, encrypt them:
 
@@ -323,7 +373,11 @@ fn others(c: oauth.Client, old: oauth.Tokens) -> ! {
 }
 ```
 
-Many providers give a refresh token only when asked: `.scope("offline_access")`, or for Google `.with("access_type", "offline")`.
+Many providers give a refresh token only when asked, and each wants to be asked in its own way. `.offline()` knows them all:
+
+- **Google** gives one only when the person agrees, so not the second time they sign in. `.offline().prompt(oauth.AskConsent)` asks them again.
+- **Slack** gives one when "token rotation" is on for your app, and **LinkedIn** only to the partners it chose.
+- **Facebook** has none: `ready()` tells you.
 
 ## A token kept fresh
 
@@ -348,7 +402,8 @@ Make one for each account, and share it between processes. The token is renewed 
 ```binx
 fn more(c: oauth.Client, assertion: String, somebodys_token: String) -> ! {
   // The program itself, with nobody signed in (client credentials).
-  let own = c.scopes(["stock:read"]).own_tokens()
+  let read = oauth.OwnScope("stock:read")
+  let own = c.scopes([read]).own_tokens()
   print(own.token_type)
 
   // A television, or a command line: the person types a code elsewhere.
@@ -362,26 +417,36 @@ fn more(c: oauth.Client, assertion: String, somebodys_token: String) -> ! {
   print(service.scope)
 
   // Somebody's token for another one: for another API, with fewer rights.
-  let x = c.exchange(oauth.Exchange(token: somebodys_token, audience: "stock", scope: "read"))
+  let x = c.exchange(oauth.Exchange(token: somebodys_token, audience: "stock", scopes: [read]))
   print(x.scope)
 
   // For an API of yours: is this token good, and whose is it?
   let i = c.introspect(somebodys_token)
-  print("{i.active} {i.subject} {i.scope}")
+  print("{i.active} {i.subject} {i.has_scope(read)}")
 }
 ```
 
-`oauth.register(address, {"client_name": "Shop", "redirect_uris": [...]}, oauth.Settings())` registers a program with a provider that allows it, and gives its `client_id` and `client_secret`.
+An exchange can also take or ask for another kind of token: `kind: oauth.IdToken`, `wanted_kind: oauth.Jwt`.
+
+**A program that registers itself**, with a provider that allows it:
+
+```binx
+fn join(address: String) -> oauth.Client! {
+  let back = "https://shop.example/auth/sso/callback"
+  let me = oauth.register(address, oauth.Registration(name: "Shop", backs: [back]), oauth.Settings())
+  oauth.openid(address, me.app(back))    // keep the id and the secret for the next time
+}
+```
 
 ## How the program proves who it is
 
-With its secret, in a header or in the form: the package does what the provider's page asks. `.auth("basic")`, `.auth("post")` or `.auth("client_secret_jwt")` decide it when the page is wrong. An empty secret is for a program that can't keep one, like an app on a phone: PKCE protects it.
+With its secret, in a header or in the form: the package does what the provider's page asks. `.auth(oauth.Basic)`, `.auth(oauth.Post)` or `.auth(oauth.SecretJwt)` decide it when the page is wrong. An empty secret is for a program that can't keep one, like an app on a phone: PKCE protects it.
 
 Better, when the provider takes it: a private key. The provider knows only the public half, so there's no secret to steal from it, or on the way.
 
 ```binx
 fn with_key(c: oauth.Client, pem: String) -> oauth.Client! {
-  c.sign_with(jwt.key("ES256", pem)?.named("shop-2026"))
+  c.sign_with(jwt.es256(pem)?.named("shop-2026"))
 }
 ```
 
@@ -409,16 +474,16 @@ fn hear(keycloak: oauth.Client, end_sessions: fn(String, String) -> !) -> http.R
 
 ```binx
 fn test_signing_in() -> ! {
-  oauth.fake("google", oauth.User(id: "1137", name: "Ana Tremblay", email: "ana@example.com"))
+  oauth.fake(oauth.Google, oauth.User(id: "1137", name: "Ana Tremblay", email: "ana@example.com"))
   let res = oauth.visit(routes(), "/auth/google?next=/orders")
   assert_eq(res.header_of("Location"), "/orders")
 
-  oauth.fake_failure("google", "access_denied")
+  oauth.fake_failure(oauth.Google, oauth.AccessDenied)
   assert_eq(oauth.visit(routes(), "/auth/google").code, 401)
 }
 ```
 
-There's no network. The cookie, the state and your own function are the real ones. `oauth.stop_faking("google")` ends it. Like `http.fake`, it's for the process that calls it and the ones it starts afterwards.
+There's no network. The cookie, the state and your own function are the real ones. `oauth.stop_faking(oauth.Google)` ends it, and `oauth.Named("staff")` is a provider that you gave a name. Like `http.fake`, it's for the process that calls it and the ones it starts afterwards.
 
 ## Settings
 
@@ -508,7 +573,7 @@ And what the other standards add:
 | Claims kept at another address (distributed claims) | no | no | yes | no |
 | Encrypted ID tokens, HS256 ID tokens | no | no | no | HS256 |
 
-From Socialite: `Socialite::driver('google')->redirect()` is `google.redirect`, `->user()` is `google.user(req)`, `->stateless()` doesn't exist, `->scopes([...])` adds and here `.scope(...)` adds, `->with([...])` is `.with(name, value)`, `getId()` is `user.id`, `getEmail()` is `user.email` or `user.claimed_email`, `Socialite::fake(...)` is `oauth.fake(...)`.
+From Socialite: `Socialite::driver('google')->redirect()` is `google.redirect`, `->user()` is `google.user(req)`, `->stateless()` doesn't exist, `->scopes([...])` is `.scope(...)`, `->setScopes([...])` is `.scopes([...])`, `->with([...])` is `.prompt(...)`, `.hint(...)`, `.offline()`, `.company(...)` or `.with(name, value)`, `getId()` is `user.id`, `getEmail()` is `user.email` or `user.claimed_email`, `Socialite::fake(...)` is `oauth.fake(...)`.
 
 ## Speed
 
@@ -516,13 +581,13 @@ A sign-in waits for the provider's network, a tenth of a second or more. These a
 
 | One takes | BinX | BinX, `--unchecked` | Go | Rust |
 |---|---|---|---|---|
-| check of an ID token, RS256 | 88 us | 88 us | 44 us | 152 us |
-| check of an ID token, ES256 | 71 us | 70 us | 73 us | 224 us |
-| a sign-in begun | 5.8 us | 5.6 us | 4.0 us | 8.1 us |
-| a fresh token, 1 reader | 0.58 us | 0.58 us | 0.05 us | - |
-| a fresh token, 100 readers | 0.63 us | 0.53 us | 0.15 us | - |
+| check of an ID token, RS256 | 91 us | 91 us | 44 us | 156 us |
+| check of an ID token, ES256 | 73 us | 73 us | 73 us | 225 us |
+| a sign-in begun | 5.8 us | 5.9 us | 4.2 us | 8.2 us |
+| a fresh token, 1 reader | 0.58 us | 0.59 us | 0.05 us | - |
+| a fresh token, 100 readers | 0.62 us | 0.65 us | 0.16 us | - |
 
-- **An RS256 token takes twice Go's time.** 72 of the 88 microseconds are the signature itself, which BinX's `crypto` checks slower than Go does. ES256 is the same in both.
+- **An RS256 token takes twice Go's time.** 73 of the 91 microseconds are the signature itself. BinX's `crypto` needs 73 for it, Go 32 and Rust's `ring` 37. ES256 is the same in BinX and Go.
 - **A sign-in** is the address with its state, nonce and PKCE, and the encrypted cookie.
 - **The fresh token** is kept by a process, and asking it is a message there and back. Go reads a variable behind a lock, which is about ten times faster. Half a microsecond is nothing beside the request it's for.
 - The Rust crate has nothing that keeps a token fresh.
@@ -538,7 +603,7 @@ A sign-in waits for the provider's network, a tenth of a second or more. These a
 ## Testing
 
 ```sh
-./test.sh            # 109 tests, on this computer only; every line of the package must run
+./test.sh            # 123 tests, on this computer only; every line of the package must run
 interop/run.sh       # the same package with a real Dex and a real Keycloak, in Docker
 ```
 
