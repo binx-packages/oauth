@@ -1,0 +1,261 @@
+/*
+  The ID token, claim by claim: every way one can be wrong (OpenID Connect
+  Core, 3.1.3.7), and the tokens a phone's app or a page brings.
+*/
+
+import base64
+import crypto
+import http
+import jsonvalue
+import jwt
+import oauth
+import sso
+import time
+
+private fn sign_in(c: oauth.Client) -> String! {
+  let t = sso.leave(http.routes().get("/auth/sso", c.redirect))
+  sso.why(c.finish(t.cookie.replace("oauth_sso=", ""), t.answer))
+}
+
+// Signs in with one thing of the ID token changed, then puts it right.
+private fn with_claim(s: sso.Sso, c: oauth.Client, name: String, value: String) -> String! {
+  s.set("claim:{name}", value)
+  let r = sign_in(c)
+  s.set("claim:{name}", "")
+  r
+}
+
+fn test_each_claim_that_is_wrong() -> ! {
+  let s = sso.start(26540)
+  let c = s.client()
+  let now = time.now().unix()
+  assert_eq(sign_in(c)?, "in: sso:ana-1 Ana Tremblay <ana@example.com>")
+
+  // Another provider's, and a token for somebody else's program.
+  sso.has(with_claim(s, c, "iss", "\"https://evil.example\"")?, "issuer: oauth: the token is from \"https://evil.example\"")
+  sso.has(with_claim(s, c, "iss", "-")?, "issuer: ")
+  sso.has(with_claim(s, c, "aud", "\"another-shop\"")?, "audience: ")
+  sso.has(with_claim(s, c, "aud", "-")?, "audience: ")
+  sso.has(with_claim(s, c, "aud", "[]")?, "audience: ")
+
+  // For several programs: only with their names, and `azp` must be this one.
+  sso.has(with_claim(s, c, "aud", "[\"shop\",\"another-shop\"]")?, "audience: oauth: the token is also for \"another-shop\"")
+  let both = c.trust_audience("another-shop")
+  sso.has(with_claim(s, both, "aud", "[\"shop\",\"another-shop\"]")?, "azp: oauth: the token is for several programs")
+  s.set("claim:azp", "\"shop\"")
+  sso.has(with_claim(s, both, "aud", "[\"shop\",\"another-shop\"]")?, "in: ")
+  sso.has(with_claim(s, c, "azp", "\"another-shop\"")?, "azp: oauth: another program asked for the token")
+
+  // Times, with a minute of tolerance.
+  sso.has(with_claim(s, c, "exp", "{now - 61}")?, "expired: ")
+  sso.has(with_claim(s, c, "exp", "{now - 30}")?, "in: ")
+  sso.has(with_claim(s, c, "exp", "-")?, "no_expiry: ")
+  sso.has(with_claim(s, c, "iat", "{now + 120}")?, "future: ")
+  sso.has(with_claim(s, c, "iat", "-")?, "issued_at: ")
+  let strict = c.with_settings(oauth.Settings(leeway_seconds: 0))
+  sso.has(with_claim(s, strict, "exp", "{now - 5}")?, "expired: ")
+
+  // Who, and for which sign-in.
+  sso.has(with_claim(s, c, "sub", "-")?, "subject: ")
+  sso.has(with_claim(s, c, "nonce", "-")?, "nonce: oauth: the ID token has no nonce")
+  sso.has(with_claim(s, c, "nonce", "\"x\"")?, "nonce: oauth: the ID token's nonce is another one's")
+  sso.has(with_claim(s, c, "at_hash", "\"x\"")?, "at_hash: ")
+  sso.has(with_claim(s, c, "at_hash", "-")?, "in: ")
+
+  // None at all.
+  s.set("token:id_token", "-")
+  sso.has(sign_in(c)?, "id_token: oauth: sso gave no ID token")
+}
+
+fn test_a_nonce_that_may_be_missing() -> ! {
+  let s = sso.start(26541)
+  var p = oauth.linkedin("", "", "").provider
+  p.name = "sso"
+  p.issuer = s.url("")
+  p.auth = ""
+  p.pkce = true
+  let c = oauth.custom(p, sso.ID, sso.CLIENT_SECRET, sso.BACK).key(sso.APP_KEY)
+  sso.has(with_claim(s, c, "nonce", "-")?, "in: ")
+  sso.has(with_claim(s, c, "nonce", "\"x\"")?, "nonce: ")
+}
+
+// ================================================================ forged signatures
+
+private fn unsigned(alg: String, claims: jsonvalue.Value) -> String {
+  let head = base64.url_encode("\{\"alg\":\"{alg}\",\"typ\":\"JWT\"\}".to_bytes())
+  "{head}.{base64.url_encode(claims.encode().to_bytes())}"
+}
+
+fn test_alg_none_and_key_confusion() -> ! {
+  let s = sso.start(26542)
+  let c = s.client()
+  let good = s.claims()
+  sso.has(sso.why(c.user_of(s.signed(good)?, "")), "in: sso:ana-1")
+
+  // "none", with and without a signature.
+  for alg in ["none", "None", "NONE", ""] {
+    sso.has(sso.why(c.user_of("{unsigned(alg, good)}.", "")), "algorithm: ")
+    sso.has(sso.why(c.user_of("{unsigned(alg, good)}.AAAA", "")), "algorithm: ")
+  }
+
+  // The public key, which anybody has, used as a shared secret; and the
+  // client's own secret.
+  for secret in [s.key.pem()?, s.key.jwk()?, sso.CLIENT_SECRET] {
+    let head = unsigned("HS256", good)
+    let mac = base64.url_encode(crypto.hmac_sha256(secret.to_bytes(), head.to_bytes()))
+    sso.has(sso.why(c.user_of("{head}.{mac}", "")), "key: ")
+  }
+
+  // Another key with the same name, and a token that was changed.
+  let other = jwt.generate("ES256")?.named("one")
+  let forged = jwt.claims_json(good.encode())?.never_expires().sign(other)
+  sso.has(sso.why(c.user_of(forged, "")), "signature: ")
+  let parts = s.signed(good)?.split(".")
+  let changed = base64.url_encode(good.with("sub", jsonvalue.string("boss")).encode().to_bytes())
+  sso.has(sso.why(c.user_of("{parts[0]}.{changed}.{parts[2]}", "")), "signature: ")
+  sso.has(sso.why(c.user_of("not a token", "")), "malformed: ")
+  sso.has(sso.why(c.user_of("x".repeat(70_000), "")), "too_large: ")
+
+  // An access token in place of an ID token.
+  let access = jwt.claims_json(good.encode())?.never_expires().typ("at+jwt").sign(s.key)
+  sso.has(sso.why(c.user_of(access, "")), "type: ")
+}
+
+fn test_at_hash_for_each_algorithm() -> ! {
+  let s = sso.start(26543)
+  s.set("about:id_token_signing_alg_values_supported", "[\"ES384\",\"EdDSA\"]")
+  let access = "access-1"
+  for alg in ["ES384", "EdDSA"] {
+    let key = jwt.generate(alg)?.named("other")
+    let hash = alg == "ES384" ? crypto.sha384(access.to_bytes()) : crypto.sha512(access.to_bytes())
+    s.put("/keys", sso.Page(body: jwt.keys([key])?.jwks()?))
+    let c = s.client()
+    for right in [true, false] {
+      let half = hash.slice(0, right ? hash.len() / 2 : 8)
+      let claims = s.claims().with("at_hash", jsonvalue.string(base64.url_encode(half)))
+      let text = jwt.claims_json(claims.encode())?.never_expires().sign(key)
+      s.put("/token", sso.Page(body: "\{\"access_token\":\"{access}\",\"id_token\":\"{text}\"\}"))
+      let r = refreshed(c, text)
+      sso.has(r, right ? "in" : "at_hash")
+    }
+  }
+}
+
+private fn refreshed(c: oauth.Client, id_token: String) -> String {
+  match c.refresh(oauth.Tokens(refresh_token: "r", id_token: id_token)) {
+    ok(_) -> "in"
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}
+
+// ================================================================ the program's own rules
+
+fn test_max_age() -> ! {
+  let s = sso.start(26544)
+  let c = s.client().max_age(300)
+  let now = time.now().unix()
+  sso.has(with_claim(s, c, "auth_time", "{now - 100}")?, "in: ")
+  sso.has(with_claim(s, c, "auth_time", "{now - 400}")?, "too_old: ")
+  sso.has(sign_in(c)?, "too_old: ")
+}
+
+fn test_claims_the_program_asks_for() -> ! {
+  let s = sso.start(26545)
+  let c = s.client().require_claim("hd", "shop.example")
+  sso.has(sign_in(c)?, "claim: oauth: the claim hd is \"\", not \"shop.example\"")
+  sso.has(with_claim(s, c, "hd", "\"evil.example\"")?, "claim: ")
+  sso.has(with_claim(s, c, "hd", "\"shop.example\"")?, "in: ")
+
+  let staff = s.client().check(only_staff)
+  sso.has(sign_in(staff)?, "?: staff only")
+  sso.has(with_claim(s, staff, "groups", "[\"staff\"]")?, "in: ")
+}
+
+private fn only_staff(t: jwt.Token) -> ! {
+  if not (t.claim("groups") ?? jsonvalue.string("")).encode().contains("\"staff\"") {
+    return Forbidden("staff only")
+  }
+}
+
+// ================================================================ tokens from an app or a page
+
+fn test_a_token_from_an_app() -> ! {
+  let s = sso.start(26546)
+  let c = s.client()
+  let claims = s.claims().with("nonce", jsonvalue.string("n-1")).with("name", jsonvalue.string("Ana"))
+  let text = s.signed(claims)
+  let u = c.user_of(text, "n-1")
+  assert_eq(u.key(), "sso:ana-1")
+  assert_eq(u.tokens.id_token, text)
+  sso.has(sso.why(c.user_of(text, "n-2")), "nonce: ")
+
+  let next_year = c.with_settings(oauth.Settings(clock: time.now().unix() + 31_536_000))
+  sso.has(sso.why(next_year.user_of(text, "n-1")), "expired: ")
+
+  sso.has(sso.why(oauth.github("id", "", sso.BACK).user_of(text, "")), "settings: oauth: github gives no ID tokens")
+}
+
+// ================================================================ the profile
+
+fn test_an_email_that_is_not_verified_joins_nothing() -> ! {
+  let s = sso.start(26547)
+  let c = s.client()
+  let app = http.routes().get("/auth/sso", c.redirect)
+
+  // Someone wrote the boss's address in their own profile.
+  s.set("me:email", "\"boss@shop.example\"")
+  for said in ["false", "-", "\"false\"", "0", "\"no\""] {
+    s.set("me:email_verified", said)
+    let t = sso.leave(app)
+    let u = c.finish(t.cookie.replace("oauth_sso=", ""), t.answer)
+    assert_eq(u.email, "")
+    assert(not u.email_verified())
+    assert_eq(u.claimed_email, "boss@shop.example")
+  }
+  for said in ["true", "\"true\"", "1", "\"1\""] {
+    s.set("me:email_verified", said)
+    sso.has(sign_in(c)?, "<boss@shop.example>")
+  }
+
+  // The ID token's address with the profile's word for another one.
+  s.set("claim:email", "\"boss@shop.example\"")
+  s.set("me:email", "\"mine@example.com\"")
+  assert(not sign_in(c)?.contains("boss"))
+}
+
+fn test_the_id_token_says_enough() -> ! {
+  let s = sso.start(26548)
+  s.set("claim:name", "\"Ana\"")
+  s.set("claim:email", "\"ana@example.com\"")
+  s.set("claim:email_verified", "true")
+  sso.has(sign_in(s.client())?, "in: sso:ana-1 Ana <ana@example.com>")
+  assert_eq(s.seen("/userinfo").len(), 0)
+}
+
+fn test_names_that_are_missing() {
+  let none_more = jsonvalue.empty_object()
+  let parts = jsonvalue.object().string("given_name", "Ana").string("family_name", "Tremblay").done()
+  assert_eq(oauth.user_from(parts, none_more).name, "Ana Tremblay")
+  let nick = jsonvalue.object().string("nickname", "ana").string("picture", "javascript:alert(1)").done()
+  assert_eq(oauth.user_from(nick, jsonvalue.string("x")).name, "ana")
+  assert_eq(oauth.user_from(nick, none_more).picture, "")
+}
+
+fn test_a_signed_profile() -> ! {
+  let s = sso.start(26549)
+  let c = s.client()
+  let me = s.claims().with("name", jsonvalue.string("Ana Signed"))
+  s.put("/userinfo", sso.Page(body: s.signed(me)?, kind: "application/jwt"))
+  sso.has(sign_in(c)?, "Ana Signed")
+
+  s.put("/userinfo", sso.Page(body: s.signed(me.with("aud", jsonvalue.string("another")))?, kind: "application/jwt"))
+  sso.has(sign_in(c)?, "audience: ")
+  s.put("/userinfo", sso.Page(body: s.signed(me.with("iss", jsonvalue.string("another")))?, kind: "application/jwt"))
+  sso.has(sign_in(c)?, "issuer: ")
+}
+
+fn test_a_provider_without_a_profile_address() -> ! {
+  let s = sso.start(26550)
+  s.set("about:userinfo_endpoint", "-")
+  sso.has(sign_in(s.client())?, "in: sso:ana-1  <>")
+}

@@ -1,0 +1,392 @@
+/*
+  The other ways to ask for tokens, how the program proves who it is, and
+  what can be done with a token besides using it.
+*/
+
+import base64
+import http
+import json
+import jsonvalue
+import jwt
+import oauth
+import sso
+import time
+
+private fn problem(r: oauth.Tokens!) -> String {
+  match r {
+    ok(t) -> "got {t.access_token.slice(0, 7)}"
+    err(e) -> "{e.fields["reason"] ?? "?"}: {e.message}"
+  }
+}
+
+// ================================================================ who the program is
+
+fn test_ways_to_prove_who_it_is() -> ! {
+  let s = sso.start(26560)
+  let c = s.client().scopes(["orders"])
+
+  // `basic` when the provider says nothing.
+  sso.has(problem(c.own_tokens()), "got access-")
+  let basic = s.last("/token")
+  assert_eq(basic.header("Authorization"), "Basic {base64.encode("shop:{sso.CLIENT_SECRET}".to_bytes())}")
+  assert(not basic.form("client_secret").sent())
+  assert_eq(basic.form("grant_type").text(), "client_credentials")
+  assert_eq(basic.form("scope").text(), "orders")
+
+  sso.has(problem(c.auth("post").own_tokens()), "got access-")
+  let post = s.last("/token")
+  assert_eq(post.form("client_secret").text(), sso.CLIENT_SECRET)
+  assert_eq(post.form("client_id").text(), sso.ID)
+  assert_eq(post.header("Authorization"), none)
+
+  // A wrong secret.
+  let wrong = oauth.openid(s.url(""), sso.ID, "not-it", sso.BACK)
+  sso.has(problem(wrong.own_tokens()), "refused: oauth: 127.0.0.1 refused: \"invalid_client\"")
+
+  // Without a secret: only the name.
+  s.set("trusting", "yes")
+  let public = oauth.openid(s.url(""), sso.ID, "", sso.BACK)
+  sso.has(problem(public.own_tokens()), "got ")
+  assert_eq(s.last("/token").form("client_id").text(), sso.ID)
+  assert_eq(s.last("/token").header("Authorization"), none)
+
+  sso.has(problem(c.auth("magic").own_tokens()), "settings: oauth: \"magic\" isn't a way")
+  sso.has(problem(c.auth("private_key_jwt").own_tokens()), "settings: oauth: private_key_jwt needs a key")
+}
+
+// What the provider's page offers decides.
+fn test_the_provider_chooses() -> ! {
+  let s = sso.start(26561)
+  s.set("trusting", "yes")
+  let ways = {"client_secret_post": "client_secret", "client_secret_jwt": "client_assertion", "tls_client_auth": ""}
+  for way in ways.keys() {
+    s.set("about:token_endpoint_auth_methods_supported", "[\"{way}\"]")
+    sso.has(problem(s.client().own_tokens()), "got ")
+    let sent = s.last("/token")
+    let field = ways[way] ?? ""
+    assert(field == "" and (sent.header("Authorization") ?? "") != "" or sent.form(field).sent())
+  }
+}
+
+fn test_a_signed_proof() -> ! {
+  let s = sso.start(26562)
+  s.set("trusting", "yes")
+  let key = jwt.generate("ES256")?.named("shop-1")
+  let c = s.client().sign_with(key)
+  sso.has(problem(c.own_tokens()), "got ")
+  let sent = s.last("/token")
+  assert_eq(sent.form("client_assertion_type").text(), "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+  assert(not sent.form("client_secret").sent())
+
+  // For the provider alone, for a minute, for one use.
+  let guard = jwt.guard(key.public()?).issuer(sso.ID).subject(sso.ID).audience(s.url(""))
+  let proof = guard.verify(sent.form("client_assertion").text() ?? "")
+  assert_eq(proof.key_id, "shop-1")
+  assert_eq((proof.expires_at ?? 0) - (proof.issued_at ?? 0), 60)
+  assert_eq(proof.id.len(), 32)
+  sso.has(problem(c.own_tokens()), "got ")
+  assert(guard.verify(s.last("/token").form("client_assertion").text() ?? "")?.id != proof.id)
+
+  // For the one that wants another name, and for the ones that want the
+  // address.
+  let named = c.with_settings(oauth.Settings(assertion_audience: "https://sso.example/token"))
+  sso.has(problem(named.own_tokens()), "got ")
+  assert_eq(jwt.unverified(s.last("/token").form("client_assertion").text() ?? "")?.audience, ["https://sso.example/token"])
+  var p = c.provider
+  p.token_audience = true
+  let okta = oauth.custom(p, sso.ID, "", sso.BACK).sign_with(key)
+  sso.has(problem(okta.own_tokens()), "got ")
+  assert_eq(jwt.unverified(s.last("/token").form("client_assertion").text() ?? "")?.audience, [s.url("/token")])
+
+  // With the secret as the key.
+  sso.has(problem(s.client().auth("client_secret_jwt").own_tokens()), "got ")
+  let shared = s.last("/token").form("client_assertion").text() ?? ""
+  assert_eq(jwt.guard(jwt.hs256(sso.CLIENT_SECRET)?).audience(s.url("")).verify(shared)?.subject, sso.ID)
+}
+
+fn test_a_secret_with_odd_letters() -> ! {
+  let s = sso.start(26563)
+  s.set("trusting", "yes")
+  let odd = oauth.openid(s.url(""), "a:b", "p%:é", sso.BACK)
+  sso.has(problem(odd.own_tokens()), "got ")
+  assert_eq(s.last("/token").header("Authorization"), "Basic {base64.encode("a%3Ab:p%25%3A%C3%A9".to_bytes())}")
+}
+
+// ================================================================ refreshing
+
+fn test_refreshing() -> ! {
+  let s = sso.start(26564)
+  let c = s.client().resource("https://api.shop.example")
+  let t = sso.leave(http.routes().get("/auth/sso", c.redirect))
+  let first = c.finish(t.cookie.replace("oauth_sso=", ""), t.answer)?.tokens
+  let second = c.refresh(first)
+  assert(second.access_token != first.access_token)
+  assert_eq(s.last("/token").form("resource").text(), "https://api.shop.example")
+
+  // A provider that gives only an access token: the rest stays.
+  s.put("/token", sso.Page(body: "\{\"access_token\":\"new\"\}"))
+  let third = c.refresh(second)
+  assert_eq(third.access_token, "new")
+  assert_eq(third.refresh_token, second.refresh_token)
+  assert_eq(third.id_token, second.id_token)
+  assert_eq(third.scope, second.scope)
+  assert_eq(third.expires_at, none)
+
+  sso.has(problem(c.refresh(oauth.Tokens())), "refresh_token: oauth: there's no refresh token")
+}
+
+fn test_a_refreshed_token_about_somebody_else() -> ! {
+  let s = sso.start(26565)
+  let c = s.client().max_age(0)
+  let old = oauth.Tokens(refresh_token: "r", id_token: s.signed(s.claims())?)
+  let other = s.signed(s.claims().with("sub", jsonvalue.string("somebody-else")))
+  s.put("/token", sso.Page(body: "\{\"access_token\":\"a\",\"id_token\":\"{other}\"\}"))
+  sso.has(problem(c.refresh(old)), "subject: oauth: the refreshed ID token is about somebody else")
+  s.put("/token", sso.Page(body: "\{\"access_token\":\"a\",\"id_token\":\"{old.id_token}\"\}"))
+  assert_eq(c.refresh(old)?.id_token, old.id_token)
+}
+
+// ================================================================ what a provider answers
+
+fn test_answers_of_every_kind() -> ! {
+  let s = sso.start(26566)
+  let c = s.client()
+  let form = "application/x-www-form-urlencoded"
+
+  // A form, as GitHub gives without being asked otherwise; text; numbers as
+  // text; scopes with commas.
+  s.put("/token", sso.Page(body: "access_token=abcdefg&scope=repo%2Cuser&token_type=bearer", kind: form))
+  let t = c.own_tokens()
+  assert_eq(t.access_token, "abcdefg")
+  assert_eq(t.scopes(), ["repo", "user"])
+  s.put("/token", sso.Page(body: "access_token=abcdefg&expires_in=60", kind: "text/plain"))
+  assert((c.own_tokens()?.expires_at ?? 0) > time.now().unix())
+  s.put("/token", sso.Page(body: "\{\"access_token\":\"abcdefg\",\"expires_in\":\"60\"\}", kind: "text/plain"))
+  assert((c.own_tokens()?.expires_at ?? 0) > time.now().unix())
+  s.put("/token", sso.Page(body: "\{\"access_token\":\"abcdefg\",\"expires_in\":9000000000000000000\}"))
+  assert((c.own_tokens()?.expires_at ?? 0) < time.now().unix() + 400_000_000)
+
+  // An error with a 200, one that's an object, one that says nothing.
+  let problems = {
+    "\{\"error\":\"bad_verification_code\"\}": "refused: oauth: sso refused: \"bad_verification_code\"",
+    "\{\"error\":\{\"message\":\"Invalid code\",\"type\":\"OAuthException\"\}\}": "refused: oauth: sso refused: \"OAuthException\": \"Invalid code\"",
+    "\{\"error\":\{\}\}": "refused: oauth: sso refused: \"http_200\"",
+    "\{\"error\":\"temporarily_unavailable\"\}": "provider: oauth: sso refused",
+    "\{\}": "provider: oauth: sso gave no access token",
+    "[]": "provider: oauth: sso gave no access token",
+    "": "provider: oauth: sso gave no access token",
+    "\{\"access_token\":\"a\",\"access_token\":\"b\"\}": "provider: oauth: ",
+    "\{\"access_token\":\"a\",\"token_type\":\"DPoP\"\}": "token_type: oauth: sso gave a token of the kind \"DPoP\"",
+    "<html>": "provider: oauth: "
+  }
+  for body in problems.keys() {
+    s.put("/token", sso.Page(body: body))
+    sso.has(problem(c.own_tokens()), problems[body] ?? "")
+  }
+  s.put("/token", sso.Page(code: 400, body: "\{\}"))
+  sso.has(problem(c.own_tokens()), "refused: oauth: sso refused: \"http_400\"")
+  s.put("/token", sso.Page(code: 429))
+  sso.has(problem(c.own_tokens()), "provider: ")
+  s.put("/token", sso.Page(code: 400, body: "\{\"error\":\"x{"é".repeat(300)}\"\}"))
+  sso.has(problem(c.own_tokens()), "é\" (cut)")
+
+  // Forms with a field twice, and with more fields than anybody sends.
+  s.put("/token", sso.Page(body: "access_token=a&access_token=b", kind: form))
+  sso.has(problem(c.own_tokens()), "the same field twice")
+  var many: List[String] = []
+  for i in 0..60_000 {
+    many.push("a{i}=1")
+  }
+  s.put("/token", sso.Page(body: many.join("&"), kind: form))
+  sso.has(problem(c.own_tokens()), "answered with 60000 fields")
+}
+
+// ================================================================ tokens at rest
+
+fn test_sealed_tokens() -> ! {
+  let t = oauth.Tokens(access_token: "access-1", refresh_token: "refresh-1", expires_at: 1)
+  let text = t.sealed(sso.APP_KEY)
+  assert(not text.contains("access"))
+  assert_eq(oauth.unsealed(text, sso.APP_KEY)?, t)
+  assert(t.expired())
+  match oauth.unsealed(text, "another-key-for-tests-0123456789-abcdef") {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "sealed")
+  }
+
+  // A sign-in's cookie isn't taken for tokens, though the key is the same.
+  let c = oauth.github("id", "", sso.BACK).key(sso.APP_KEY)
+  match oauth.unsealed(c.begin("/", "")?.saved, sso.APP_KEY) {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "sealed")
+  }
+}
+
+// ================================================================ assertions and exchanges
+
+fn test_a_signed_text_for_tokens() -> ! {
+  let s = sso.start(26567)
+  sso.has(problem(s.client().scopes(["mail"]).tokens_for("signed-text")), "got ")
+  let sent = s.last("/token")
+  assert_eq(sent.form("grant_type").text(), "urn:ietf:params:oauth:grant-type:jwt-bearer")
+  assert_eq(sent.form("assertion").text(), "signed-text")
+  assert_eq(sent.form("scope").text(), "mail")
+}
+
+fn test_an_exchange() -> ! {
+  let s = sso.start(26568)
+  let c = s.client().resource("https://api.shop.example")
+  s.set("token:issued_token_type", "\"urn:ietf:params:oauth:token-type:jwt\"")
+  s.set("token:token_type", "\"N_A\"")
+  let t = c.exchange(oauth.Exchange(token: "hers", actor: "mine", wanted_kind: "jwt", audience: "stock", scope: "read"))
+  assert_eq(t.issued_type, "urn:ietf:params:oauth:token-type:jwt")
+  let sent = s.last("/token")
+  assert_eq(sent.form("grant_type").text(), "urn:ietf:params:oauth:grant-type:token-exchange")
+  assert_eq(sent.form("subject_token").text(), "hers")
+  assert_eq(sent.form("subject_token_type").text(), "urn:ietf:params:oauth:token-type:access_token")
+  assert_eq(sent.form("actor_token").text(), "mine")
+  assert_eq(sent.form("actor_token_type").text(), "urn:ietf:params:oauth:token-type:access_token")
+  assert_eq(sent.form("requested_token_type").text(), "urn:ietf:params:oauth:token-type:jwt")
+  assert_eq(sent.form("audience").text(), "stock")
+  assert_eq(sent.form("scope").text(), "read")
+  assert_eq(sent.form("resource").text(), "https://api.shop.example")
+
+  sso.has(problem(c.exchange(oauth.Exchange(token: "hers", kind: "urn:x:own"))), "got ")
+  assert_eq(s.last("/token").form("subject_token_type").text(), "urn:x:own")
+  sso.has(problem(c.exchange(oauth.Exchange(token: ""))), "settings: ")
+}
+
+// ================================================================ taking back, and asking what it is
+
+private fn said(r: !) -> String {
+  match r {
+    ok -> "done"
+    err(e) -> "{e.fields["reason"] ?? "?"}: {e.message}"
+  }
+}
+
+fn test_taking_a_token_back() -> ! {
+  let s = sso.start(26569)
+  let c = s.client()
+  s.put("/revoke", sso.Page(body: ""))
+  assert_eq(said(c.revoke(oauth.Tokens(access_token: "a", refresh_token: "r"))), "done")
+  assert_eq(s.last("/revoke").form("token").text(), "r")
+  assert_eq(s.last("/revoke").form("token_type_hint").text(), "refresh_token")
+  assert_eq(said(c.revoke(oauth.Tokens(access_token: "a"))), "done")
+  assert_eq(s.last("/revoke").form("token_type_hint").text(), "access_token")
+  s.put("/revoke", sso.Page(code: 400, body: "\{\"error\":\"unsupported_token_type\"\}"))
+  sso.has(said(c.revoke(oauth.Tokens(access_token: "a"))), "refused: ")
+  sso.has(said(oauth.github("id", "", sso.BACK).revoke(oauth.Tokens())), "settings: ")
+}
+
+fn test_what_a_token_is() -> ! {
+  let s = sso.start(26570)
+  let c = s.client()
+  let now = time.now().unix()
+  s.put("/introspect", sso.Page(body: "\{\"active\":true,\"sub\":\"ana-1\",\"scope\":\"orders\",\"aud\":\"api\",\"exp\":{now + 60},\"client_id\":\"x\"\}"))
+  let i = c.introspect("a-token")
+  assert(i.active)
+  assert_eq(i.subject, "ana-1")
+  assert_eq(i.audience, ["api"])
+  assert_eq(i.expires_at, now + 60)
+  assert_eq(s.last("/introspect").form("token").text(), "a-token")
+  s.put("/introspect", sso.Page(body: "\{\"active\":true,\"aud\":[\"api\",\"web\"]\}"))
+  assert_eq(c.introspect("a-token")?.audience, ["api", "web"])
+
+  // Not active: nothing of it is given, whatever the answer has.
+  for body in ["\{\"active\":false,\"sub\":\"ana-1\"\}", "\{\"sub\":\"ana-1\"\}", "\{\"active\":\"true\",\"sub\":\"ana-1\"\}", "\{\"active\":true,\"sub\":\"ana-1\",\"exp\":{now - 100}\}"] {
+    s.put("/introspect", sso.Page(body: body))
+    assert_eq(c.introspect("a-token")?, oauth.Introspection())
+  }
+  match oauth.github("id", "", sso.BACK).introspect("a") {
+    ok(_) -> assert(false)
+    err(e) -> assert_eq(e.fields["reason"] ?? "", "settings")
+  }
+}
+
+// ================================================================ devices
+
+private fn quick(s: sso.Sso) -> oauth.Client {
+  s.client().with_settings(oauth.Settings(device_wait_ms: 1))
+}
+
+fn test_a_device() -> ! {
+  let s = sso.start(26571)
+  let c = quick(s)
+  s.put("/device", sso.Page(body: "\{\"device_code\":\"dc\",\"user_code\":\"WDJB-MJHT\",\"verification_uri\":\"https://sso.example/device\",\"verification_uri_complete\":\"https://sso.example/device?c=1\",\"expires_in\":60,\"interval\":2\}"))
+  let d = c.device()
+  assert_eq(d.code, "WDJB-MJHT")
+  assert_eq(d.address, "https://sso.example/device")
+  assert_eq(d.whole_address, "https://sso.example/device?c=1")
+  assert_eq(d.wait_seconds, 2)
+  assert_eq(s.last("/device").form("scope").text(), "openid profile email")
+  assert(not json.encode(d).contains("\"dc\""))
+
+  // Not yet, then slower, then the network goes, then done.
+  s.put("/token", sso.Page(code: 400, body: "\{\"error\":\"authorization_pending\"\}"))
+  let wait = c.poll(d)
+  assert_eq(wait.wait_seconds, 2)
+  s.put("/token", sso.Page(code: 400, body: "\{\"error\":\"slow_down\"\}"))
+  assert_eq(c.poll(d)?.wait_seconds, 7)
+  let done: Channel[String] = channel()
+  spawn wait_for(c, d, done)
+  time.sleep(30)
+  s.put("/token", sso.Page(code: 503))
+  time.sleep(60)
+  s.put("/token", sso.Page(body: "\{\"access_token\":\"access-9\"\}"))
+  assert_eq(done.receive(), "got access-")
+  assert_eq(s.last("/token").form("device_code").text(), "dc")
+
+  // The person says no, or nobody comes.
+  s.put("/token", sso.Page(code: 400, body: "\{\"error\":\"access_denied\"\}"))
+  sso.has(problem(c.wait_for(d)), "refused: ")
+  var old = d
+  old.expires_at = 1
+  sso.has(problem(c.wait_for(old)), "refused: oauth: nobody typed the code in time")
+}
+
+private fn wait_for(c: oauth.Client, d: oauth.Device, done: Channel[String]) {
+  done.send(problem(c.wait_for(d)))
+}
+
+private fn device_problem(c: oauth.Client) -> String {
+  match c.device() {
+    ok(d) -> "{d.address} {d.wait_seconds}"
+    err(e) -> e.message
+  }
+}
+
+fn test_devices_that_do_not_work() -> ! {
+  let s = sso.start(26572)
+  s.put("/device", sso.Page(body: "\{\"user_code\":\"A\"\}"))
+  sso.has(device_problem(s.client()), "sso gave no code for the device")
+  s.put("/device", sso.Page(body: "\{\"user_code\":\"A\",\"device_code\":\"b\",\"verification_url\":\"https://g.example\",\"interval\":-5\}"))
+  assert_eq(device_problem(s.client()), "https://g.example 5")
+  sso.has(device_problem(oauth.x("id", "", sso.BACK)), "x has no sign-in for devices")
+}
+
+// ================================================================ registering a program
+
+fn test_registering() -> ! {
+  let s = sso.start(26573)
+  s.put("/register", sso.Page(code: 201, body: "\{\"client_id\":\"new-1\",\"client_secret\":\"new-secret\"\}"))
+  let r = oauth.register(s.url(""), {"client_name": "Shop"}, oauth.Settings())
+  assert_eq(r.client_id, "new-1")
+  assert_eq(r.client_secret, "new-secret")
+  assert_eq(s.last("/register").body, "\{\"client_name\":\"Shop\"\}")
+  assert(not json.encode(r).contains("new-secret"))
+
+  s.put("/register", sso.Page(code: 201, body: "\{\}"))
+  sso.has(registering(s.url("")), "gave no client_id")
+  s.put("/register", sso.Page(code: 403, body: "\{\"error\":\"access_denied\"\}"))
+  sso.has(registering(s.url("")), "refused: \"access_denied\"")
+  s.set("about:registration_endpoint", "-")
+  sso.has(registering(s.url("")), "doesn't register programs by itself")
+}
+
+private fn registering(address: String) -> String {
+  match oauth.register(address, {"client_name": "Shop"}, oauth.Settings()) {
+    ok(r) -> r.client_id
+    err(e) -> e.message
+  }
+}

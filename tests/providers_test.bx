@@ -1,0 +1,399 @@
+/*
+  Each provider by name, without the network: its own page about itself
+  (tests/data/discovery), and the answers its documentation shows.
+*/
+
+import base64
+import crypto
+import fs
+import http
+import jsonvalue
+import jwt
+import oauth
+import sso
+import time
+import url
+
+let CALLBACK = "https://shop.example/auth/callback"
+
+// A provider played by http.fake: its page and its keys.
+type Stage {
+  key: jwt.Key
+  client: oauth.Client
+}
+
+// `make` makes the client once the fake is there: the process that asks for
+// the provider's page is started then.
+private fn stage(page: String, make: fn() -> oauth.Client) -> Stage! {
+  let key = jwt.generate("RS256")?.named("k1")
+  let about = jsonvalue.parse(page)
+  let keys = (about.get("jwks_uri") ?? about).as_string() ?? ""
+  let asked = (about.get("issuer") ?? about).as_string() ?? ""
+  let answers = {
+    "*/.well-known/openid-configuration": http.Response(200, "application/json", page, []),
+    keys.replace("https://", ""): http.Response(200, "application/json", jwt.keys([key])?.jwks()?, [])
+  }
+  http.fake(answers)
+  assert(asked != "")
+  Stage(key, make().key(sso.APP_KEY))
+}
+
+// A whole sign-in: `claims` go in the ID token, with the nonce that was
+// asked, and `api` is what the other addresses answer.
+private fn sign_in(s: Stage, claims: jsonvalue.Value, api: Map[String, http.Response], more: String) -> oauth.User! {
+  let c = s.client
+  let b = c.begin("/", "")
+  let asked = url.parse(b.address)
+  let now = time.now().unix()
+  let nonce = asked.query("nonce").text() ?? ""
+  var all = claims.with("iat", jsonvalue.int(now)).with("exp", jsonvalue.int(now + 300))
+  if nonce != "" and not claims.has("nonce") {
+    all = all.with("nonce", jsonvalue.string(nonce))
+  }
+  let id_token = jwt.payload(all.encode().to_bytes()).typ("JWT").sign(s.key)
+  let e = c.endpoints()
+  var answers = api
+  let given = jsonvalue.object().string("access_token", "access-1").string("token_type", "bearer").string("id_token", id_token).done()
+  answers[e.token.replace("https://", "")] = http.Response(200, "application/json", given.encode(), [])
+  http.fake(answers)
+  let iss = e.says_issuer ? "&iss={url.encode(e.issuer)}" : ""
+  c.finish(b.saved, "code=abc&state={asked.query("state").text() ?? ""}{iss}{more}")
+}
+
+private fn page_of(name: String) -> String! {
+  fs.read("tests/data/discovery/{name}.json")
+}
+
+private fn person(issuer: String, client: String) -> jsonvalue.ObjectBuilder {
+  jsonvalue.object().string("iss", issuer).string("aud", client).string("sub", "1137")
+}
+
+private fn api(address: String, body: String) -> Map[String, http.Response] {
+  { address: http.Response(200, "application/json", body, []) }
+}
+
+private fn last_form(name: String) -> String {
+  for s in http.sent() {
+    match url.value_in(s.body, name).text() {
+      some(v) -> return v
+      none -> {}
+    }
+  }
+  ""
+}
+
+// ================================================================ Google
+
+fn test_google() -> ! {
+  let s = stage(page_of("google")?, fn() => oauth.google("g-1", "a-secret", CALLBACK))
+  let claims = person("https://accounts.google.com", "g-1").string("azp", "g-1").string("name", "Ana Tremblay").string("email", "ana@example.com").bool("email_verified", true).string("picture", "https://lh3.example/a.png").string("hd", "shop.example")
+  let u = sign_in(s, claims.done(), {}, "")
+  assert_eq(u.key(), "google:1137")
+  assert_eq(u.email, "ana@example.com")
+  assert_eq(u.picture, "https://lh3.example/a.png")
+  assert(s.client.begin("/", "")?.address.starts_with("https://accounts.google.com/o/oauth2/v2/auth?"))
+
+  // The older name for itself, and only for Google.
+  assert_eq(sign_in(s, person("accounts.google.com", "g-1").string("name", "A").string("email", "a@b.example").done(), {}, "")?.id, "1137")
+
+  // One company only.
+  let company = Stage(s.key, s.client.with("hd", "shop.example").require_claim("hd", "shop.example"))
+  assert_eq(sign_in(company, claims.done(), {}, "")?.id, "1137")
+  sso.has(sso.why(sign_in(company, claims.string("hd", "evil.example").done(), {}, "")), "claim: ")
+}
+
+// ================================================================ Microsoft
+
+let COMPANY = "11111111-2222-3333-4444-555555555555"
+
+private fn microsoft(tenant: String) -> Stage! {
+  stage(page_of("microsoft")?, fn() => oauth.microsoft(tenant, "m-1", "a-secret", CALLBACK))
+}
+
+private fn employee(tid: String) -> jsonvalue.ObjectBuilder {
+  person("https://login.microsoftonline.com/{tid}/v2.0", "m-1").string("tid", tid).string("name", "Ana Tremblay").string("email", "ana@example.com")
+}
+
+fn test_microsoft_and_its_tenants() -> ! {
+  let personal = "9188040d-6c67-4c5b-b112-36a304b66dad"
+  let anyone = microsoft("common")
+  assert_eq(sign_in(anyone, employee(COMPANY).done(), {}, "")?.key(), "microsoft:1137")
+  assert_eq(sign_in(anyone, employee(personal).done(), {}, "&iss=x")?.name, "Ana Tremblay")
+
+  // The company in `tid` must be the one of the issuer, and an id.
+  sso.has(sso.why(sign_in(anyone, employee(COMPANY).string("tid", personal).done(), {}, "")), "issuer: ")
+  for bad in ["", "evil", "11111111x2222-3333-4444-555555555555", "1111111/-2222-3333-4444-555555555555"] {
+    sso.has(sso.why(sign_in(anyone, employee(bad).done(), {}, "")), "issuer: ")
+  }
+
+  let companies = microsoft("organizations")
+  assert_eq(sign_in(companies, employee(COMPANY).done(), {}, "")?.id, "1137")
+  sso.has(sso.why(sign_in(companies, employee(personal).done(), {}, "")), "issuer: ")
+  let people = microsoft("consumers")
+  assert_eq(sign_in(people, employee(personal).done(), {}, "")?.id, "1137")
+  sso.has(sso.why(sign_in(people, employee(COMPANY).done(), {}, "")), "issuer: ")
+}
+
+fn test_one_company_at_microsoft() -> ! {
+  let own = page_of("microsoft")?.replace("\{tenantid\}", COMPANY)
+  let s = stage(own, fn() => oauth.microsoft(COMPANY, "m-1", "a-secret", CALLBACK))
+  assert_eq(sign_in(s, employee(COMPANY).done(), {}, "")?.id, "1137")
+  let other = "99999999-2222-3333-4444-555555555555"
+  sso.has(sso.why(sign_in(s, employee(other).done(), {}, "")), "issuer: ")
+}
+
+// An administrator writes the boss's address in their own directory.
+fn test_the_address_microsoft_gives_is_only_claimed() -> ! {
+  let s = microsoft("common")
+  let u = sign_in(s, employee(COMPANY).bool("email_verified", true).done(), {}, "")
+  assert_eq(u.email, "")
+  assert_eq(u.claimed_email, "ana@example.com")
+  assert_eq(sign_in(s, employee(COMPANY).bool("xms_edov", true).done(), {}, "")?.email, "ana@example.com")
+  assert_eq(sign_in(s, employee(COMPANY).string("xms_edov", "1").done(), {}, "")?.email, "ana@example.com")
+}
+
+// ================================================================ Apple
+
+fn test_apple() -> ! {
+  let key = jwt.generate("ES256")
+  let mine = oauth.AppleKey(team: "TEAM123456", key_id: "KEY1234567", pem: key.private_pem()?)
+  let s = stage(page_of("apple")?, fn() => oauth.apple("example.shop.web", mine, CALLBACK))
+  let claims = person("https://appleid.apple.com", "example.shop.web").string("email", "ana@example.com").string("email_verified", "true").done()
+
+  // The first time, the name is in the form.
+  let user = url.encode("\{\"name\":\{\"firstName\":\"Ana\",\"lastName\":\"Tremblay\"\},\"email\":\"evil@example.com\"\}")
+  let u = sign_in(s, claims, {}, "&user={user}")
+  assert_eq(u.key(), "apple:1137")
+  assert_eq(u.name, "Ana Tremblay")
+  assert_eq(u.email, "ana@example.com")
+  assert_eq(sign_in(s, claims, {}, "")?.name, "")
+
+  // The secret Apple wants: signed, short, with the team and the key.
+  let t = jwt.guard(key.public()?).issuer("TEAM123456").audience("https://appleid.apple.com").subject("example.shop.web").verify(last_form("client_secret"))
+  assert_eq(t.key_id, "KEY1234567")
+  assert_eq((t.expires_at ?? 0) - (t.issued_at ?? 0), 300)
+
+  // The answer is a form of Apple's site: the cookie must come with it.
+  let res = s.client.start("/", "")
+  sso.has(res.header_of("Location") ?? "", "&response_mode=form_post")
+  assert(not (res.header_of("Location") ?? "").contains("code_challenge"))
+  sso.has(res.header_of("Set-Cookie") ?? "", "Secure; HttpOnly; SameSite=None")
+}
+
+// The two routes of Apple, the second with POST.
+fn test_an_answer_that_is_a_form() -> ! {
+  let c = oauth.apple("id", oauth.AppleKey("T", "K", "x"), CALLBACK).key(sso.APP_KEY)
+  oauth.fake("apple", oauth.User(id: "9", name: "Ana"))
+  let done = fn(_req: http.Request, u: oauth.User) -> http.Response! { http.text(u.key()) }
+  let app = http.routes().get("/auth", c.redirect).post("/auth/callback", c.callback(done)).get("/auth/callback", c.callback(done))
+  let begun = app.answer(http.incoming("GET", "/auth"))
+  let to = url.parse(begun.header_of("Location") ?? "")
+  let cookie = sso.cookies(begun)
+  let form = http.incoming("POST", "/auth/callback").with_body(to.query_string, "application/x-www-form-urlencoded")
+  assert_eq(app.answer(form.with_header("Cookie", cookie)).body, "apple:9")
+
+  // A broken key is said when the secret is made.
+  oauth.stop_faking("apple")
+  let bad = stage(page_of("apple")?, fn() => oauth.apple("id", oauth.AppleKey("T", "K", "not a key"), CALLBACK))
+  sso.has(sso.why(sign_in(bad, person("https://appleid.apple.com", "id").done(), {}, "")), "key: jwt: ")
+}
+
+// ================================================================ GitHub
+
+let GITHUB_USER = "\{\"login\":\"ana\",\"id\":583231,\"avatar_url\":\"https://avatars.example/u/1\",\"name\":\"Ana Tremblay\",\"email\":\"public@example.com\"\}"
+
+private fn plain(c: oauth.Client) -> Stage! {
+  Stage(jwt.generate("ES256")?, c.key(sso.APP_KEY))
+}
+
+fn test_github() -> ! {
+  let s = plain(oauth.github("gh-1", "a-secret", CALLBACK))
+  var answers = api("api.github.com/user", GITHUB_USER)
+  let emails = "[\{\"email\":\"old@example.com\",\"verified\":true,\"primary\":false\},\{\"email\":\"ana@example.com\",\"verified\":true,\"primary\":true\}]"
+  answers["api.github.com/user/emails"] = http.Response(200, "application/json", emails, [])
+  let u = sign_in(s, jsonvalue.empty_object(), answers, "")
+  assert_eq(u.key(), "github:583231")
+  assert_eq(u.nickname, "ana")
+  assert_eq(u.email, "ana@example.com")
+  http.assert_sent(fn(r: http.Sent) => r.url == "https://github.com/login/oauth/access_token" and r.body.contains("client_secret=a-secret") and (r.headers["Accept"] ?? "") == "application/json")
+  http.assert_sent(fn(r: http.Sent) => r.url == "https://api.github.com/user" and (r.headers["Authorization"] ?? "") == "Bearer access-1")
+
+  // An address that isn't verified, and a token that may not see the list.
+  answers["api.github.com/user/emails"] = http.Response(200, "application/json", emails.replace("true,\"primary\":true", "false,\"primary\":true"), [])
+  let v = sign_in(s, jsonvalue.empty_object(), answers, "")
+  assert_eq(v.email, "")
+  assert_eq(v.claimed_email, "ana@example.com")
+  answers["api.github.com/user/emails"] = http.Response(404, "application/json", "\{\"message\":\"Not Found\"\}", [])
+  let w = sign_in(s, jsonvalue.empty_object(), answers, "")
+  assert_eq(w.email, "")
+  assert_eq(w.claimed_email, "public@example.com")
+}
+
+fn test_a_companys_github() -> ! {
+  let c = oauth.github_at("https://github.shop.example/", "id", "s", CALLBACK)
+  let e = c.endpoints()
+  assert_eq(e.token, "https://github.shop.example/login/oauth/access_token")
+  assert_eq(e.userinfo, "https://github.shop.example/api/v3/user")
+  c.close()
+}
+
+// ================================================================ Facebook
+
+fn test_facebook() -> ! {
+  let s = plain(oauth.facebook("fb-1", "a-secret", CALLBACK))
+  let me = "\{\"id\":\"1022\",\"name\":\"Ana Tremblay\",\"email\":\"ana@example.com\",\"picture\":\{\"data\":\{\"url\":\"https://fb.example/a.jpg\"\}\}\}"
+  let u = sign_in(s, jsonvalue.empty_object(), api("graph.facebook.com/v23.0/me*", me), "")
+  assert_eq(u.key(), "facebook:1022")
+  assert_eq(u.picture, "https://fb.example/a.jpg")
+  // Facebook doesn't say whether it's verified.
+  assert_eq(u.email, "")
+  assert_eq(u.claimed_email, "ana@example.com")
+  let proof = crypto.hmac_sha256("a-secret".to_bytes(), "access-1".to_bytes()).hex()
+  http.assert_sent(fn(r: http.Sent) => r.url.ends_with("&appsecret_proof={proof}"))
+  assert_eq(oauth.facebook_with("v24.0", "id", "s", CALLBACK).endpoints()?.token, "https://graph.facebook.com/v24.0/oauth/access_token")
+}
+
+// ================================================================ GitLab, LinkedIn, Slack
+
+fn test_gitlab() -> ! {
+  let s = stage(page_of("gitlab")?, fn() => oauth.gitlab("gl-1", "a-secret", CALLBACK))
+  let more = "\{\"sub\":\"1137\",\"name\":\"Ana Tremblay\",\"nickname\":\"ana\",\"email\":\"ana@example.com\",\"email_verified\":true\}"
+  let u = sign_in(s, person("https://gitlab.com", "gl-1").done(), api("gitlab.com/oauth/userinfo", more), "")
+  assert_eq(u.key(), "gitlab:1137")
+  assert_eq(u.nickname, "ana")
+  assert_eq(u.email, "ana@example.com")
+  assert_eq(oauth.gitlab_at("https://gitlab.shop.example/", "id", "s", CALLBACK).provider.issuer, "https://gitlab.shop.example")
+}
+
+fn test_linkedin() -> ! {
+  let s = stage(page_of("linkedin")?, fn() => oauth.linkedin("li-1", "a-secret", CALLBACK))
+  // It doesn't give the nonce back.
+  let claims = person("https://www.linkedin.com/oauth", "li-1").string("name", "Ana").string("email", "ana@example.com").string("email_verified", "true").string("nonce", "").done()
+  assert_eq(sign_in(s, claims, {}, "")?.email, "ana@example.com")
+  assert_eq(last_form("client_secret"), "a-secret")
+  assert_eq(last_form("code_verifier"), "")
+}
+
+fn test_slack() -> ! {
+  let s = stage(page_of("slack")?, fn() => oauth.slack("sl-1", "a-secret", CALLBACK))
+  let claims = person("https://slack.com", "sl-1").string("name", "Ana").string("email", "ana@example.com").bool("email_verified", true).done()
+  assert_eq(sign_in(s, claims, {}, "")?.key(), "slack:1137")
+
+  // Slack says its errors with a 200.
+  let b = s.client.begin("/", "")
+  http.fake({"slack.com/api/openid.connect.token": http.json({"error": "invalid_code"})})
+  let state = url.parse(b.address)?.query("state").text() ?? ""
+  sso.has(sso.why(s.client.finish(b.saved, "code=x&state={state}")), "refused: oauth: slack refused: \"invalid_code\"")
+}
+
+// ================================================================ Discord, Bitbucket, X
+
+fn test_discord() -> ! {
+  let s = plain(oauth.discord("d-1", "a-secret", CALLBACK))
+  let me = "\{\"id\":\"80351110224678912\",\"username\":\"ana\",\"global_name\":\"Ana T\",\"avatar\":\"a_8342\",\"verified\":true,\"email\":\"ana@example.com\"\}"
+  let u = sign_in(s, jsonvalue.empty_object(), api("discord.com/api/users/@me", me), "")
+  assert_eq(u.key(), "discord:80351110224678912")
+  assert_eq(u.name, "Ana T")
+  assert_eq(u.email, "ana@example.com")
+  assert_eq(u.picture, "https://cdn.discordapp.com/avatars/80351110224678912/a_8342.gif")
+  let plainer = me.replace("\"a_8342\"", "null").replace("\"Ana T\"", "null").replace("\"verified\":true", "\"verified\":false")
+  let v = sign_in(s, jsonvalue.empty_object(), api("discord.com/api/users/@me", plainer), "")
+  assert_eq(v.name, "ana")
+  assert_eq(v.picture, "")
+  assert_eq(v.email, "")
+  http.assert_sent(fn(r: http.Sent) => (r.headers["Authorization"] ?? "") == "Basic {base64.encode("d-1:a-secret".to_bytes())}")
+}
+
+fn test_bitbucket() -> ! {
+  let s = plain(oauth.bitbucket("b-1", "a-secret", CALLBACK))
+  let me = "\{\"account_id\":\"557058:1\",\"uuid\":\"\{x\}\",\"display_name\":\"Ana Tremblay\",\"nickname\":\"ana\",\"links\":\{\"avatar\":\{\"href\":\"https://bb.example/a.png\"\}\}\}"
+  var answers = api("api.bitbucket.org/2.0/user", me)
+  answers["api.bitbucket.org/2.0/user/emails"] = http.Response(200, "application/json", "\{\"values\":[\{\"email\":\"b@example.com\",\"is_primary\":false,\"is_confirmed\":true\},\{\"email\":\"ana@example.com\",\"is_primary\":true,\"is_confirmed\":true\}]\}", [])
+  let u = sign_in(s, jsonvalue.empty_object(), answers, "")
+  assert_eq(u.key(), "bitbucket:557058:1")
+  assert_eq(u.email, "ana@example.com")
+  assert_eq(u.picture, "https://bb.example/a.png")
+
+  // Without the scope for the addresses.
+  answers["api.bitbucket.org/2.0/user/emails"] = http.Response(403, "application/json", "\{\"type\":\"error\",\"error\":\{\"message\":\"no\"\}\}", [])
+  assert_eq(sign_in(s, jsonvalue.empty_object(), answers, "")?.email, "")
+  answers["api.bitbucket.org/2.0/user/emails"] = http.Response(200, "application/json", "\{\"values\":[\{\"email\":\"ana@example.com\",\"is_primary\":true,\"is_confirmed\":false\}]\}", [])
+  assert_eq(sign_in(s, jsonvalue.empty_object(), answers, "")?.claimed_email, "ana@example.com")
+}
+
+fn test_x() -> ! {
+  let s = plain(oauth.x("x-1", "a-secret", CALLBACK))
+  let me = "\{\"data\":\{\"id\":\"2244994945\",\"name\":\"Ana Tremblay\",\"username\":\"ana\",\"profile_image_url\":\"https://pbs.example/a.jpg\",\"confirmed_email\":\"ana@example.com\"\}\}"
+  let u = sign_in(s, jsonvalue.empty_object(), api("api.x.com/2/users/me*", me), "")
+  assert_eq(u.key(), "x:2244994945")
+  assert_eq(u.nickname, "ana")
+  assert_eq(u.email, "ana@example.com")
+  let nobody = api("api.x.com/2/users/me*", "\{\"errors\":[]\}")
+  sso.has(sso.why(sign_in(s, jsonvalue.empty_object(), nobody, "")), "x doesn't say who signed in")
+}
+
+// ================================================================ companies' own servers
+
+private fn company_page(issuer: String, base: String) -> String {
+  jsonvalue
+    .object()
+    .string("issuer", issuer)
+    .string("authorization_endpoint", "{base}/authorize")
+    .string("token_endpoint", "{base}/token")
+    .string("jwks_uri", "{base}/keys")
+    .string("end_session_endpoint", "{base}/logout")
+    .done()
+    .encode()
+}
+
+fn test_okta_auth0_keycloak_and_cognito() -> ! {
+  let okta = stage(company_page("https://shop.okta.com/oauth2/default", "https://shop.okta.com/oauth2/default/v1"), fn() => oauth.okta("https://shop.okta.com/oauth2/default/", "c-1", "s", CALLBACK))
+  let auth0 = stage(company_page("https://shop.ca.auth0.com/", "https://shop.ca.auth0.com"), fn() => oauth.auth0("shop.ca.auth0.com", "c-1", "s", CALLBACK))
+  let realm = "https://sso.shop.example/realms/shop"
+  let keycloak = stage(company_page(realm, "{realm}/protocol/openid-connect"), fn() => oauth.keycloak("{realm}/", "c-1", "s", CALLBACK))
+  let pool = "https://cognito-idp.ca-central-1.amazonaws.com/ca-central-1_AbCdEf123"
+  let cognito = stage(company_page(pool, "https://shop.auth.ca-central-1.amazoncognito.com/oauth2"), fn() => oauth.cognito("ca-central-1_AbCdEf123", "c-1", "s", CALLBACK))
+
+  let issuers = ["https://shop.okta.com/oauth2/default", "https://shop.ca.auth0.com/", realm, pool]
+  let stages = [okta, auth0, keycloak, cognito]
+  let names = ["okta", "auth0", "keycloak", "cognito"]
+  for i in 0..4 {
+    // Cognito writes email_verified as text in some answers.
+    let claims = person(issuers[i], "c-1").string("name", "Ana").string("email", "ana@example.com").string("email_verified", "true").done()
+    let u = sign_in(stages[i], claims, {}, "")
+    assert_eq(u.key(), "{names[i]}:1137")
+    assert_eq(u.email, "ana@example.com")
+  }
+
+  // Cognito has its own word for the page to come back to.
+  let out = cognito.client.logout(oauth.Tokens(), "https://shop.example/")
+  sso.has(out.header_of("Location") ?? "", "/logout?client_id=c-1&logout_uri=https%3A%2F%2Fshop.example%2F")
+}
+
+// ================================================================ a provider of your own
+
+private fn read_bixi(v: oauth.Visit) -> oauth.User! {
+  let me = v.get("https://api.bixi.example/me")
+  oauth.User(id: (me.get("number") ?? me).as_string() ?? "", name: (me.get("rider") ?? me).as_string() ?? "")
+}
+
+fn test_a_provider_described_by_the_program() -> ! {
+  let bixi = oauth.Provider(
+    name: "bixi",
+    endpoints: oauth.Endpoints(authorization: "https://bixi.example/sign-in", token: "https://bixi.example/token"),
+    scopes: ["profile", "trips"],
+    separator: ",",
+    profile: read_bixi
+  )
+  let s = plain(oauth.custom(bixi, "b", "s", CALLBACK))
+  sso.has(s.client.begin("/", "")?.address, "scope=profile%2Ctrips")
+  let u = sign_in(s, jsonvalue.empty_object(), api("api.bixi.example/me", "\{\"number\":\"42\",\"rider\":\"Ana\"\}"), "")
+  assert_eq(u.key(), "bixi:42")
+
+  // The profile's address must be https too.
+  let careless = oauth.Provider(name: "x", endpoints: bixi.endpoints, profile: fn(v) -> oauth.User! {
+    let _ = v.get("http://api.bixi.example/me")
+    oauth.User(id: "1")
+  })
+  sso.has(sso.why(sign_in(plain(oauth.custom(careless, "b", "s", CALLBACK))?, jsonvalue.empty_object(), {}, "")), "isn't https://")
+}

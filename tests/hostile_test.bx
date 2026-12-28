@@ -1,0 +1,167 @@
+/*
+  Text from strangers: visitors, and a provider that is broken or bad.
+  Whatever it is, the answer is a failure, never a crash and never a sign-in.
+*/
+
+import crypto
+import http
+import oauth
+import requests.{addresses}
+import sso
+import url
+
+let PIECES = [
+  "state=",
+  "code=",
+  "iss=",
+  "error=",
+  "&",
+  "=",
+  "%",
+  "%00",
+  "%2e",
+  "+",
+  "é",
+  "\"",
+  "[",
+  ".",
+  "-",
+  "\n",
+  "A",
+  "1",
+  "/",
+  "//",
+  "\\",
+  "?",
+  "#",
+  "@",
+  ":",
+  "https://",
+  "evil.example"
+]
+
+// Numbers that look random and are the same on every run, so that a failure
+// can be seen again: one of these for each turn.
+type Dice {
+  bytes: Bytes
+
+  // The number at place `k`, less than `below`.
+  fn roll(self, k: Int, below: Int) -> Int {
+    (self.bytes.byte(k % 64) * 256 + self.bytes.byte((k + 1) % 64)) % below
+  }
+
+  fn junk(self, k: Int, most: Int) -> String {
+    var parts: List[String] = []
+    for i in 0..self.roll(k, most) {
+      parts.push(PIECES[self.roll(k + 1 + i, PIECES.len())])
+    }
+    parts.join("")
+  }
+
+  // `text` cut, repeated, with something put in, or with a byte less.
+  fn bend(self, k: Int, text: String) -> String {
+    let at = self.roll(k, text.len() + 1)
+    let left = text.slice(0, at)
+    let right = text.slice(at, text.len())
+    match self.roll(k + 2, 4) {
+      0 -> left
+      1 -> "{left}{PIECES[self.roll(k + 3, PIECES.len())]}{right}"
+      2 -> "{left}{left}{right}"
+      _ -> "{left}{right.slice(right == "" ? 0 : 1, right.len())}"
+    }
+  }
+}
+
+private fn dice(turn: String) -> Dice {
+  Dice(crypto.sha512(turn.to_bytes()))
+}
+
+fn test_answers_and_cookies_made_of_junk() -> ! {
+  let c = oauth.github("id", "", "https://shop.example/back").key(sso.APP_KEY)
+  // Whatever gets as far as the provider is refused there.
+  http.fake({"github.com/*": http.json({"error": "bad_verification_code"})})
+  let b = c.begin("/", "")
+  let state = url.parse(b.address)?.query("state").text() ?? ""
+  let good = "code=abc&state={state}"
+  for i in 0..3000 {
+    let d = dice("answer {i}")
+    let saved = d.roll(0, 2) == 0 ? b.saved : d.bend(1, b.saved)
+    let answer = d.roll(5, 3) == 0 ? d.junk(6, 30) : d.bend(6, good)
+    assert(not sso.why(c.finish(saved, answer)).starts_with("in: "), answer)
+  }
+}
+
+// Where a browser at https://shop.example/auth goes for `next`, by the rules
+// that make open redirects: it drops tabs and line breaks, and reads \ as /.
+private fn leaves(next: String) -> Bool {
+  let read = next.replace("\t", "").replace("\n", "").replace("\r", "").replace("\\", "/").trim()
+  read.starts_with("//") or not read.starts_with("/")
+}
+
+fn test_pages_to_go_to_made_of_junk() {
+  var kept = 0
+  for i in 0..20_000 {
+    let next = "/{dice("page {i}").junk(0, 8)}"
+    let to = addresses.local_page(next, 1000)
+    assert(not leaves(to), next)
+    kept += to == next ? 1 : 0
+  }
+  assert(kept > 5000)
+}
+
+fn test_id_tokens_made_of_junk() -> ! {
+  let s = sso.start(26596)
+  let c = s.client()
+  let good = s.signed(s.claims())
+  for i in 0..2000 {
+    let d = dice("token {i}")
+    let bent = d.roll(0, 4) == 0 ? d.junk(1, 20) : d.bend(1, good)
+    if bent != good {
+      assert(not sso.why(c.user_of(bent, "")).starts_with("in: "), bent)
+    }
+  }
+}
+
+fn test_what_a_provider_says_made_of_junk() -> ! {
+  let s = sso.start(26597)
+  let c = s.client()
+  let app = http.routes().get("/auth/sso", c.redirect)
+  let values = ["null", "true", "12", "-1", "1e400", "\"\"", "\"x\"", "[]", "[[]]", "\{\}", "\{\"a\":1\}", "-"]
+  let names = ["access_token", "token_type", "expires_in", "refresh_token", "scope", "id_token"]
+  let about = ["issuer", "jwks_uri", "token_endpoint", "id_token_signing_alg_values_supported", "token_endpoint_auth_methods_supported"]
+  let me = ["sub", "name", "email", "email_verified", "picture"]
+
+  for value in values {
+    for name in names {
+      s.set("token:{name}", value)
+      let t = sso.leave(app)
+      let _ = sso.why(c.finish(t.cookie.replace("oauth_sso=", ""), t.answer))
+      s.set("token:{name}", "")
+    }
+    for name in me {
+      s.set("me:{name}", value)
+      let t = sso.leave(app)
+      let r = sso.why(c.finish(t.cookie.replace("oauth_sso=", ""), t.answer))
+      // Nothing but true verifies an address, and nobody is without an id.
+      assert(name != "email_verified" or value == "true" or r.ends_with("<>"), "{value} {r}")
+      assert(name != "sub" or not r.starts_with("in: ") or value == "-", "{value} {r}")
+      s.set("me:{name}", "")
+    }
+    for name in about {
+      s.set("about:{name}", value)
+      let r = sso.why(s.client().user_of("x.y.z", ""))
+      assert(not r.starts_with("in: "), r)
+      s.set("about:{name}", "")
+    }
+  }
+
+  // Bodies cut anywhere.
+  let whole = "\{\"access_token\":\"a\",\"token_type\":\"Bearer\",\"expires_in\":3600\}"
+  for i in 0..whole.len() {
+    s.put("/token", sso.Page(body: whole.slice(0, i)))
+    match c.own_tokens() {
+      ok(_) -> assert(false, "taken: {whole.slice(0, i)}")
+      err(_) -> {}
+    }
+  }
+}

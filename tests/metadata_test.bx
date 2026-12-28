@@ -1,0 +1,180 @@
+/*
+  What a provider says of itself, and every way it can be wrong; addresses
+  that aren't https; and servers that are huge or never end.
+*/
+
+import http
+import net
+import oauth
+import sso
+import time
+
+private fn problem(c: oauth.Client) -> String {
+  match c.key(sso.APP_KEY).ready() {
+    ok -> "ready"
+    err(e) -> "{e.fields["reason"] ?? "?"}: {e.message}"
+  }
+}
+
+private fn at(address: String) -> oauth.Client {
+  oauth.openid(address, "id", "", sso.BACK)
+}
+
+fn test_only_https() {
+  sso.has(problem(at("http://sso.shop.example")), "settings: oauth: the provider's address, \"http://sso.shop.example\", isn't https://")
+  sso.has(problem(at("ftp://sso.shop.example")), "starts with https://")
+  sso.has(problem(at("sso.shop.example")), "isn't an address")
+  sso.has(problem(at("https://ana:pw@sso.shop.example")), "has a user or a password in it")
+  sso.has(problem(at("https://sso.shop.example/#x")), "has a # part")
+
+  // Names that look like this computer and aren't.
+  for host in ["localhost.evil.example", "127.0.0.1.evil.example", "127.0.0.2", "0.0.0.0", "localhos"] {
+    sso.has(problem(at("http://{host}")), "isn't https://")
+  }
+
+  // The address people come back to.
+  sso.has(problem(oauth.github("id", "", "http://shop.example/back")), "the address the visitor comes back to, \"http://shop.example/back\", isn't https://")
+  assert_eq(problem(oauth.github("id", "", "http://[::1]:8080/back")), "ready")
+  let private_net = oauth.github("id", "", "http://shop:8080/back").with_settings(oauth.Settings(allow_http: true))
+  assert_eq(problem(private_net), "ready")
+}
+
+fn test_settings_that_cannot_work() {
+  let c = oauth.github("id", "", sso.BACK)
+  sso.has(problem(oauth.github("", "", sso.BACK)), "the client id is empty")
+  sso.has(problem(c.with_settings(oauth.Settings(timeout_ms: 0))), "are 1 or more")
+  sso.has(problem(c.with_settings(oauth.Settings(leeway_seconds: -1))), "can't be negative")
+}
+
+fn test_a_page_that_is_wrong() -> ! {
+  let s = sso.start(26590)
+  assert_eq(problem(at(s.url(""))), "ready")
+  assert_eq(at(s.url("")).endpoints()?.token, s.url("/token"))
+
+  // It calls itself something else: a page put there by somebody.
+  s.set("about:issuer", "\"https://evil.example\"")
+  sso.has(problem(at(s.url(""))), "settings: oauth: the provider calls itself \"https://evil.example\"")
+  s.set("about:issuer", "")
+
+  s.set("about:token_endpoint", "-")
+  sso.has(problem(at(s.url(""))), "doesn't say where it gives tokens")
+  s.set("about:token_endpoint", "\"http://sso.shop.example/token\"")
+  sso.has(problem(at(s.url(""))), "the address that gives tokens, \"http://sso.shop.example/token\", isn't https://")
+  s.set("about:token_endpoint", "")
+
+  s.set("about:authorization_endpoint", "-")
+  match s.client().begin("/", "") {
+    ok(_) -> assert(false)
+    err(e) -> sso.has(e.message, "sso doesn't say where people sign in")
+  }
+
+  s.put("/.well-known/openid-configuration", sso.Page(code: 404))
+  sso.has(problem(at(s.url(""))), "provider: oauth: ")
+  s.put("/.well-known/openid-configuration", sso.Page(body: "<html>"))
+  sso.has(problem(at(s.url(""))), "something that isn't JSON")
+}
+
+// A provider on the internet that names an address on this computer.
+fn test_an_address_only_this_computer_reaches() {
+  let page = "\{\"issuer\":\"https://sso.example\",\"token_endpoint\":\"http://127.0.0.1:9200/\"\}"
+  http.fake({"sso.example/*": http.Response(200, "application/json", page, [])})
+  sso.has(problem(at("https://sso.example")), "the address that gives tokens is on this computer, and \"https://sso.example\" isn't")
+}
+
+fn test_a_provider_without_keys() -> ! {
+  let s = sso.start(26591)
+  s.set("about:jwks_uri", "-")
+  sso.has(sso.why(s.client().user_of(s.signed(s.claims())?, "")), "settings: oauth: sso doesn't say where its keys are")
+}
+
+fn test_the_page_is_asked_again_when_it_is_old() -> ! {
+  let s = sso.start(26592)
+  let c = s.client().with_settings(oauth.Settings(keep_seconds: 0))
+  let good = s.signed(s.claims())
+  sso.has(sso.why(c.user_of(good, "")), "in: ")
+  time.sleep(50)
+  sso.has(sso.why(c.user_of(good, "")), "in: ")
+  time.sleep(50)
+  assert(s.seen("/.well-known/openid-configuration").len() >= 2)
+
+  // Its keys moved: they're asked there.
+  s.put("/new-keys", sso.Page(body: s.key.jwks_text()))
+  s.set("about:jwks_uri", s.url("/new-keys"))
+  sso.has(sso.why(c.user_of(good, "")), "in: ")
+  time.sleep(50)
+  sso.has(sso.why(c.user_of(good, "")), "in: ")
+  assert_eq(s.seen("/new-keys").len(), 1)
+
+  // The provider is away: what is known is still used.
+  s.put("/.well-known/openid-configuration", sso.Page(code: 500))
+  sso.has(sso.why(c.user_of(good, "")), "in: ")
+  time.sleep(50)
+  sso.has(sso.why(c.user_of(good, "")), "in: ")
+  // Nothing is left running once it's closed.
+  c.close()
+  time.sleep(50)
+}
+
+fn test_too_many_wait() -> ! {
+  let out: Channel[String] = channel()
+  let quiet = at("http://127.0.0.1:26594").with_settings(oauth.Settings(max_waiting: 1, timeout_ms: 1500))
+  let l = match net.listen(26594) {
+    some(l) -> l
+    none -> return error("port 26594 is taken")
+  }
+  spawn drip(l, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n", 100)
+  for _i in 0..3 {
+    spawn tell(quiet, out)
+  }
+  var many = 0
+  for _i in 0..3 {
+    if (out.receive() ?? "").contains("too many requests wait") {
+      many += 1
+    }
+  }
+  assert_eq(many, 2)
+}
+
+private fn tell(c: oauth.Client, out: Channel[String]) {
+  match c.endpoints() {
+    ok(e) -> out.send(e.token)
+    err(e) -> out.send(e.message)
+  }
+}
+
+// ================================================================ answers that never end
+
+// Answers a little at a time, for ever.
+private fn drip(l: net.Listener, head: String, pause_ms: Int) {
+  while true {
+    match l.accept() {
+      some(conn) -> spawn drip_on(conn, head, pause_ms)
+      none -> return
+    }
+  }
+}
+
+private fn drip_on(c: net.Conn, head: String, pause_ms: Int) {
+  let _ = c.write(head)
+  while c.write(" ") {
+    time.sleep(pause_ms)
+  }
+}
+
+fn test_an_answer_that_never_ends() -> ! {
+  let l = match net.listen(26595) {
+    some(l) -> l
+    none -> return error("port 26595 is taken")
+  }
+  spawn drip(l, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n", 20)
+  let start = time.now()
+  let c = at("http://127.0.0.1:26595").with_settings(oauth.Settings(timeout_ms: 400))
+  sso.has(problem(c), "provider: oauth: ")
+  assert(start.since().in_ms() < 2000)
+}
+
+// Our own certificate authority, which this file isn't.
+fn test_a_certificate_authority_of_the_company() {
+  let c = at("https://127.0.0.1:26599").with_settings(oauth.Settings(ca_file: "tests/data/README.md"))
+  sso.has(problem(c), "provider: oauth: ")
+}

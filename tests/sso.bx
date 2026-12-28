@@ -1,0 +1,389 @@
+/*
+  A provider written for the tests: strict where a good one is, and with
+  knobs that make it dishonest. It listens on 127.0.0.1 only.
+
+    let sso = sso.start(26500)
+    sso.set("claim:aud", "\"another-shop\"")     its ID tokens are for another program
+*/
+
+import base64
+import crypto
+import http
+import jsonvalue
+import jwt
+import oauth
+import time
+import url
+
+let ID = "shop"
+let CLIENT_SECRET = "for-tests-only-0123456789-abcdefghij"
+let APP_KEY = "for-tests-only-a-key-of-the-shop-0123456789"
+let BACK = "http://localhost:8080/auth/sso/callback"
+
+type Page {
+  code: Int = 200
+  body: String = ""
+  kind: String = "application/json"
+  headers: List[http.Header] = []
+}
+
+// What a code or a token stands for.
+type Given {
+  redirect_uri: String = ""
+  challenge: String = ""
+  nonce: String = ""
+  scope: String = ""
+  used: Bool = false
+}
+
+enum Say {
+  Handle(req: http.Request, reply: Channel[http.Response])
+  Set(name: String, value: String)
+  Put(path: String, page: Page)
+  Seen(path: String, reply: Channel[List[http.Request]])
+}
+
+type Sso {
+  port: Int
+  key: jwt.Key
+  box: Channel[Say]
+
+  fn url(self, path: String) -> String {
+    "http://127.0.0.1:{self.port}{path}"
+  }
+
+  // Turns a knob: see `Server`. "" turns it back.
+  fn set(self, name: String, value: String) {
+    self.box.send(Set(name, value))
+  }
+
+  // Another page at this path, instead of the provider's own.
+  fn put(self, path: String, page: Page) {
+    self.box.send(Put(path, page))
+  }
+
+  // The requests that came for this path.
+  fn seen(self, path: String) -> List[http.Request] {
+    let reply: Channel[List[http.Request]] = channel()
+    self.box.send(Seen(path, reply))
+    reply.receive() ?? []
+  }
+
+  // The last form sent to this path.
+  fn last(self, path: String) -> http.Request {
+    self.seen(path).last() ?? http.incoming("GET", "/nothing-came")
+  }
+
+  // A client of this provider, as a shop would make it.
+  fn client(self) -> oauth.Client {
+    oauth.openid(self.url(""), ID, CLIENT_SECRET, BACK).named("sso").key(APP_KEY)
+  }
+
+  // The claims of a good ID token, signed with the provider's key.
+  fn signed(self, claims: jsonvalue.Value) -> String! {
+    jwt.payload(claims.encode().to_bytes()).typ("JWT").sign(self.key)
+  }
+
+  fn claims(self) -> jsonvalue.Value {
+    good_claims(self.url(""), time.now().unix())
+  }
+}
+
+fn good_claims(issuer: String, now: Int) -> jsonvalue.Value {
+  jsonvalue
+    .object()
+    .string("iss", issuer)
+    .string("sub", "ana-1")
+    .string("aud", ID)
+    .int("iat", now)
+    .int("exp", now + 300)
+    .done()
+}
+
+// ================================================================ the server
+
+type Server {
+  base: String
+  key: jwt.Key
+  knobs: Map[String, String] = {}
+  pages: Map[String, Page] = {}
+  log: List[http.Request] = []
+  codes: Map[String, Given] = {}
+  refreshes: Map[String, Given] = {}
+  made: Int = 0
+  out: http.Response = http.Response(200, "application/json", "", [])
+
+  fn knob(self, name: String) -> String {
+    self.knobs[name] ?? ""
+  }
+
+  var fn handle(self, req: http.Request) {
+    self.log.push(req)
+    match self.pages[req.path] {
+      some(p) -> {
+        self.out = http.Response(p.code, p.kind, p.body, p.headers)
+        return
+      }
+      none -> {}
+    }
+    self.made += 1
+    match req.path {
+      "/.well-known/openid-configuration" -> self.out = self.about()
+      "/.well-known/oauth-authorization-server" -> self.out = self.about()
+      "/keys" -> self.out = http.Response(200, "application/json", self.key.jwks_text(), [])
+      "/authorize" -> self.authorize(req)
+      "/token" -> self.token(req)
+      "/userinfo" -> self.out = self.userinfo(req)
+      _ -> self.out = http.text("no page").status(404)
+    }
+  }
+
+  // ---------------------------------------------------------------- pages
+
+  fn about(self) -> http.Response {
+    let b = self.base
+    var o = jsonvalue
+      .object()
+      .string("issuer", b)
+      .string("authorization_endpoint", "{b}/authorize")
+      .string("token_endpoint", "{b}/token")
+      .string("userinfo_endpoint", "{b}/userinfo")
+      .string("jwks_uri", "{b}/keys")
+      .string("revocation_endpoint", "{b}/revoke")
+      .string("introspection_endpoint", "{b}/introspect")
+      .string("device_authorization_endpoint", "{b}/device")
+      .string("pushed_authorization_request_endpoint", "{b}/par")
+      .string("end_session_endpoint", "{b}/logout")
+      .string("registration_endpoint", "{b}/register")
+      .value("id_token_signing_alg_values_supported", jsonvalue.strings(["none", "HS256", "ES256"]))
+      .bool("authorization_response_iss_parameter_supported", true)
+      .done()
+    http.Response(200, "application/json", changed(o, self.knobs, "about:").encode(), [])
+  }
+
+  // Everything a good provider checks before it gives a code.
+  var fn authorize(self, req: http.Request) {
+    let q = fn(name: String) => req.query(name).text() ?? ""
+    if q("client_id") != ID or q("redirect_uri") != BACK or q("response_type") != "code" or q("code_challenge_method") != "S256" {
+      self.out = http.text("a bad request").status(400)
+      return
+    }
+    let code = "code-{self.made}-{crypto.random_bytes(8).hex()}"
+    self.codes[code] = Given(q("redirect_uri"), q("code_challenge"), q("nonce"), q("scope"))
+    var back = [oauth.Field("code", code), oauth.Field("state", q("state")), oauth.Field("iss", self.base)]
+    var parts: List[String] = []
+    for f in back {
+      parts.push("{f.name}={url.encode(f.value)}")
+    }
+    self.out = http.redirect_away("{q("redirect_uri")}?{parts.join("&")}")
+  }
+
+  var fn token(self, req: http.Request) {
+    let f = fn(name: String) => req.form(name).text() ?? ""
+    let basic = "Basic {base64.encode("{ID}:{CLIENT_SECRET}".to_bytes())}"
+    if (req.header("Authorization") ?? "") != basic and f("client_secret") != CLIENT_SECRET and self.knob("trusting") == "" {
+      self.out = refused("invalid_client", 401)
+      return
+    }
+    match f("grant_type") {
+      "authorization_code" -> {
+        let g = self.codes[f("code")] ?? Given(used: true)
+        let challenge = base64.url_encode(crypto.sha256(f("code_verifier").to_bytes()))
+        if g.used or g.redirect_uri != f("redirect_uri") or g.challenge != challenge {
+          self.out = refused("invalid_grant", 400)
+          return
+        }
+        var after = g
+        after.used = true
+        self.codes[f("code")] = after
+        self.give(g)
+      }
+      "refresh_token" -> {
+        let g = self.refreshes[f("refresh_token")] ?? Given(used: true)
+        if g.used {
+          self.out = refused("invalid_grant", 400)
+          return
+        }
+        // A refresh token is for one use, as RFC 9700 asks.
+        var after = g
+        after.used = true
+        self.refreshes[f("refresh_token")] = after
+        self.give(Given(scope: g.scope))
+      }
+      _ -> self.give(Given(scope: f("scope")))
+    }
+  }
+
+  var fn give(self, g: Given) {
+    let access = "access-{self.made}-{crypto.random_bytes(8).hex()}"
+    let refresh = "refresh-{self.made}-{crypto.random_bytes(8).hex()}"
+    self.refreshes[refresh] = g
+    var o = jsonvalue
+      .object()
+      .string("access_token", access)
+      .string("refresh_token", refresh)
+      .string("token_type", "Bearer")
+      .int("expires_in", 3600)
+      .string("scope", g.scope)
+      .done()
+    if g.scope.contains("openid") {
+      var c = good_claims(self.base, time.now().unix())
+      if g.nonce != "" {
+        c = c.with("nonce", jsonvalue.string(g.nonce))
+      }
+      let half = crypto.sha256(access.to_bytes()).slice(0, 16)
+      c = c.with("at_hash", jsonvalue.string(base64.url_encode(half)))
+      o = o.with("id_token", jsonvalue.string(self.id_token(changed(c, self.knobs, "claim:"))))
+    }
+    self.out = http.Response(200, "application/json", changed(o, self.knobs, "token:").encode(), [])
+  }
+
+  fn id_token(self, claims: jsonvalue.Value) -> String {
+    jwt.payload(claims.encode().to_bytes()).typ("JWT").sign(self.key) catch e { e.message }
+  }
+
+  fn userinfo(self, req: http.Request) -> http.Response {
+    if not (req.header("Authorization") ?? "").starts_with("Bearer access-") {
+      return refused("invalid_token", 401)
+    }
+    let me = (
+      jsonvalue
+      .object()
+      .string("sub", "ana-1")
+      .string("name", "Ana Tremblay")
+      .string("email", "ana@example.com")
+      .bool("email_verified", true)
+      .string("picture", "https://sso.example/ana.png")
+      .done()
+    )
+    http.Response(200, "application/json", changed(me, self.knobs, "me:").encode(), [])
+  }
+}
+
+extend jwt.Key {
+  fn jwks_text(self) -> String {
+    jwt.KeySet([self]).jwks() catch e { e.message }
+  }
+}
+
+fn refused(code: String, status: Int) -> http.Response {
+  http.json({"error": code}).status(status)
+}
+
+// The object with the knobs that start with `prefix`: each is a member, as
+// JSON text, or "-" to take it out.
+fn changed(o: jsonvalue.Value, knobs: Map[String, String], prefix: String) -> jsonvalue.Value {
+  var out = o
+  for k in knobs.keys() {
+    let v = knobs[k] ?? ""
+    if k.starts_with(prefix) and v != "" {
+      let name = k.slice(prefix.len(), k.len())
+      out = v == "-" ? out.without(name) : out.with(name, jsonvalue.parse(v) catch jsonvalue.string(v))
+    }
+  }
+  out
+}
+
+private fn keep(server: Server, box: Channel[Say]) {
+  var s = server
+  for m in box {
+    match m {
+      Handle(req, reply) -> {
+        s.handle(req)
+        reply.send(s.out)
+      }
+      Set(name, value) -> {
+        s.knobs[name] = value
+      }
+      Put(path, page) -> {
+        s.pages[path] = page
+      }
+      Seen(path, reply) -> {
+        var out: List[http.Request] = []
+        for r in s.log {
+          if r.path == path {
+            out.push(r)
+          }
+        }
+        reply.send(out)
+      }
+    }
+  }
+}
+
+private fn serve(port: Int, box: Channel[Say]) -> ! {
+  http.serve_at("127.0.0.1", port, fn(req: http.Request) -> http.Response {
+    let reply: Channel[http.Response] = channel()
+    box.send(Handle(req, reply))
+    reply.receive() ?? http.text("").status(500)
+  }, http.Immediate)?
+}
+
+fn start(port: Int) -> Sso! {
+  let box: Channel[Say] = channel()
+  let key = jwt.generate("ES256")?.named("one")
+  spawn keep(Server("http://127.0.0.1:{port}", key), box)
+  spawn serve(port, box)
+  let s = Sso(port, key, box)
+  let _ = http.retry(300, 10).get(s.url("/up"))?
+  s
+}
+
+// ================================================================ a browser
+
+// A sign-in under way: the visitor is about to come back with `answer`.
+type Trip {
+  asked: url.Url
+  answer: String
+  cookie: String
+  begun: http.Response
+
+  fn come_back(self, app: http.Routes) -> http.Response {
+    app.answer(http.incoming("GET", "/auth/sso/callback?{self.answer}").with_header("Cookie", self.cookie))
+  }
+
+  // The same, with one value of the answer changed; "" takes it out.
+  fn but(self, name: String, value: String) -> Trip {
+    var t = self
+    let u = url.parse("/?{self.answer}") catch url.Url()
+    let v = value == "" ? u.without_query(name) : u.with_query(name, value)
+    t.answer = v.query_string
+    t
+  }
+}
+
+fn cookies(res: http.Response) -> String {
+  var out: List[String] = []
+  for h in res.headers {
+    if h.name == "Set-Cookie" {
+      out.push(h.value.split(";").first() ?? "")
+    }
+  }
+  out.join("; ")
+}
+
+// Goes to /auth/sso, and on to the provider, which sends back at once.
+fn leave(app: http.Routes) -> Trip! {
+  leave_from(app, "/auth/sso")
+}
+
+fn leave_from(app: http.Routes, path: String) -> Trip! {
+  let begun = app.answer(http.incoming("GET", path))
+  let to = begun.header_of("Location") ?? ""
+  assert(to != "", "no redirect: {begun.code} {begun.body}")
+  let page = http.without_redirecting().get(to)
+  let back = url.parse(page.header_of("Location") ?? "https://sso.example/{page.code}")
+  Trip(url.parse(to)?, back.query_string, cookies(begun), begun)
+}
+
+// The reason of a failure and what it says, or "in: " and who it is.
+fn why(r: oauth.User!) -> String {
+  match r {
+    ok(u) -> "in: {u.key()} {u.name} <{u.email}>"
+    err(e) -> "{e.fields["reason"] ?? "?"}: {e.message}"
+  }
+}
+
+fn has(text: String, part: String) {
+  assert_eq(text.contains(part) ? part : text, part)
+}

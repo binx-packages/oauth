@@ -1,0 +1,64 @@
+/*
+  A thousand ID tokens, good and bad, made and judged by go-oidc
+  (tools/golden-go). This package never takes one that Go refuses. What it
+  refuses alone must be for a check that go-oidc leaves to the program.
+*/
+
+import fs
+import http
+import json
+import jwt
+import oauth
+import requests.{metadata}
+import signing.{id_token}
+
+let ISSUER = "https://sso.shop.example"
+
+// 2026-01-01, when the tokens were made.
+let THEN = 1767225600
+
+private fn verdict(c: oauth.Client, known: metadata.Known, token: String) -> String {
+  let expected = id_token.Expected(nonce: "the-nonce-of-this-sign-in", access_token: "access-for-tests")
+  match id_token.check(c, known, token, expected) {
+    ok(_) -> "ok"
+    err(e) -> e.fields["reason"] ?? e.message
+  }
+}
+
+fn test_the_same_answers_as_go() -> ! {
+  let lines = fs.read("tests/data/id_tokens.txt")?.trim().split("\n")
+  http.fake({"sso.shop.example/keys": http.Response(200, "application/json", lines[0], [])})
+  let algorithms = ["RS256", "PS256", "ES256", "ES384", "EdDSA"]
+  let about = oauth.Endpoints(issuer: ISSUER, token: "{ISSUER}/token", keys: "{ISSUER}/keys", algorithms: algorithms)
+  let p = oauth.Provider(name: "sso", endpoints: about, openid: true, profile: fn(_v) -> oauth.User! { oauth.User(id: "1") })
+  let c = (
+    oauth
+    .custom(p, "shop", "", "https://shop.example/back")
+    .with_settings(oauth.Settings(clock: THEN, leeway_seconds: 0))
+  )
+  let known = metadata.find(c.box, c.settings)
+
+  var same = 0
+  var stricter: Map[String, Int] = {}
+  for i in 1..lines.len() {
+    let parts = lines[i].split(" ")
+    let mine = verdict(c, known, parts[1])
+    if (mine == "ok") == (parts[0] == "ok") {
+      same += 1
+    } else {
+      // Never laxer than Go.
+      assert(mine != "ok", "Go says {parts[0]}: {lines[i]}")
+      if mine == "expired" {
+        assert_eq(jwt.unverified(parts[1])?.expires_at, THEN)
+      }
+      stricter[mine] = (stricter[mine] ?? 0) + 1
+    }
+  }
+  // "expired" is for a token whose last second is this one: RFC 7519 says
+  // it's over, and Go still takes it. "malformed" is for a signature whose
+  // last letter has bits that mean nothing: Go doesn't look at them.
+  assert(same > (lines.len() - 1) * 8 / 10, json.encode(stricter))
+  for reason in stricter.keys() {
+    assert(["azp", "audience", "issued_at", "subject", "future", "expired", "malformed"].contains(reason), reason)
+  }
+}

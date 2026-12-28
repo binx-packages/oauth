@@ -1,0 +1,97 @@
+/*
+  Signing out at the provider, and hearing that somebody did.
+*/
+
+import http
+import jsonvalue
+import jwt
+import oauth
+import sso
+import time
+
+private fn where_to(r: http.Response!) -> String {
+  match r {
+    ok(res) -> res.header_of("Location") ?? ""
+    err(e) -> e.message
+  }
+}
+
+fn test_signing_out_there_too() -> ! {
+  let s = sso.start(26585)
+  let c = s.client()
+  let t = oauth.Tokens(id_token: "an-id-token")
+  assert_eq(
+    where_to(c.logout(t, "https://shop.example/bye")),
+    s.url("/logout?client_id=shop&post_logout_redirect_uri=https%3A%2F%2Fshop.example%2Fbye&id_token_hint=an-id-token")
+  )
+  sso.has(where_to(c.logout(t, "http://shop.example/bye")), "isn't https://")
+  sso.has(where_to(oauth.github("id", "", sso.BACK).logout(t, "https://shop.example/")), "github has no page to sign out")
+}
+
+// ================================================================ the provider tells
+
+let EVENTS = "\{\"http://schemas.openid.net/event/backchannel-logout\":\{\}\}"
+
+private fn notice(s: sso.Sso) -> jsonvalue.Value! {
+  s.claims().with("events", jsonvalue.parse(EVENTS)?).with("jti", jsonvalue.string("n-1")).with("sid", jsonvalue.string("session-1"))
+}
+
+private fn heard(c: oauth.Client, token: String) -> String {
+  match c.read_logout(token) {
+    ok(o) -> "{o.provider} {o.user_id} {o.session} {o.token_id}"
+    err(e) -> "{e.fields["reason"] ?? "?"}: {e.message}"
+  }
+}
+
+fn test_a_logout_token() -> ! {
+  let s = sso.start(26586)
+  let c = s.client()
+  let good = notice(s)
+  let now = time.now().unix()
+  assert_eq(heard(c, s.signed(good)?), "sso ana-1 session-1 n-1")
+  let typed = jwt.payload(good.encode().to_bytes()).typ("logout+jwt").sign(s.key)
+  assert_eq(heard(c, typed), "sso ana-1 session-1 n-1")
+
+  // An ID token isn't one, nor the other way round.
+  sso.has(heard(c, s.signed(s.claims())?), "not_logout: ")
+  sso.has(heard(c, s.signed(good.with("events", jsonvalue.parse("\{\}")?))?), "not_logout: ")
+  sso.has(heard(c, s.signed(good.with("nonce", jsonvalue.string("x")))?), "not_logout: ")
+  sso.has(sso.why(c.user_of(typed, "")), "type: ")
+
+  sso.has(heard(c, s.signed(good.with("aud", jsonvalue.string("another")))?), "audience: ")
+  sso.has(heard(c, s.signed(good.with("iss", jsonvalue.string("another")))?), "issuer: ")
+  sso.has(heard(c, s.signed(good.with("iat", jsonvalue.int(now - 1000)))?), "too_old: ")
+  sso.has(heard(c, s.signed(good.without("jti"))?), "id: ")
+  sso.has(heard(c, s.signed(good.without("sub").without("sid"))?), "subject: ")
+  assert_eq(heard(c, s.signed(good.without("sid"))?), "sso ana-1  n-1")
+
+  let forged = jwt.payload(good.encode().to_bytes()).typ("JWT").sign(jwt.generate("ES256")?.named("one"))
+  sso.has(heard(c, forged), "signature: ")
+  sso.has(heard(oauth.github("id", "", sso.BACK), typed), "settings: ")
+}
+
+fn test_the_route_the_provider_calls() -> ! {
+  let s = sso.start(26587)
+  let told: Channel[String] = channel()
+  let c = s.client().log(fn(e) => told.send(e.message))
+  let app = (
+    http
+    .routes()
+    .post("/out", c.logged_out(fn(o) => told.send(o.session)))
+    .post("/broken", c.logged_out(fn(_o) -> ! { return NotFound("the database is away") }))
+  )
+  let form = {"logout_token": s.signed(notice(s)?)?}
+  let res = app.answer(http.incoming("POST", "/out").with_form(form))
+  assert_eq(res.code, 200)
+  assert_eq(res.header_of("Cache-Control"), "no-store")
+  assert_eq(told.receive(), "session-1")
+
+  assert_eq(app.answer(http.incoming("POST", "/out").with_form({"logout_token": "x"})).code, 400)
+  assert_eq(app.answer(http.incoming("POST", "/out")).code, 400)
+  assert_eq(app.answer(http.incoming("POST", "/broken").with_form(form)).code, 500)
+
+  // The provider's keys can't be had: it may try again.
+  let away = oauth.openid("http://127.0.0.1:26598", "id", "", sso.BACK)
+  let later = http.routes().post("/out", away.logged_out(fn(_o) => told.send("")))
+  assert_eq(later.answer(http.incoming("POST", "/out").with_form(form)).code, 503)
+}

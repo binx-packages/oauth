@@ -1,0 +1,360 @@
+/*
+  RFC 9700 (OAuth 2.0 Security Best Current Practice), attack by attack: the
+  ones a program that signs people in can be the victim of. Each test does
+  what the attacker does. The numbers are the RFC's sections.
+*/
+
+import http
+import json
+import oauth
+import sso
+import url
+
+private fn signed_in(_req: http.Request, user: oauth.User) -> http.Response! {
+  http.redirect(user.next)
+}
+
+private fn routes(c: oauth.Client) -> http.Routes {
+  http.routes().get("/auth/sso", c.redirect).get("/auth/sso/callback", c.callback(signed_in))
+}
+
+// The reason the program refuses this trip with.
+private fn reason(c: oauth.Client, t: sso.Trip) -> String {
+  let name = c.redirect_uri == sso.BACK ? "oauth_{c.provider.name}=" : "__Host-oauth_{c.provider.name}="
+  let r = sso.why(c.finish(t.cookie.replace(name, ""), t.answer))
+  r.split(":").first() ?? ""
+}
+
+// ================================================================ 4.1: where the answer goes
+
+fn test_4_1_the_return_address_is_exact_and_sent_twice() -> ! {
+  let s = sso.start(26520)
+  let c = s.client()
+  let t = sso.leave(routes(c))
+  assert_eq(t.asked.query("redirect_uri").text(), sso.BACK)
+  assert_eq(reason(c, t), "in")
+  assert_eq(s.last("/token").form("redirect_uri").text(), sso.BACK)
+
+  // Changed on the way to the provider: it gives no code.
+  let page = http.without_redirecting().get(t.asked.text().replace("callback", "evil"))
+  assert_eq(page.code, 400)
+
+  // The visitor can't choose it.
+  let to = routes(c).answer(http.incoming("GET", "/auth/sso?redirect_uri=https://evil.example/")).header_of("Location") ?? ""
+  assert_eq(url.parse(to)?.query("redirect_uri").list(), [sso.BACK])
+}
+
+// A sign-in that was begun with another return address, or that was changed
+// on the way: the provider refuses the first, this program the second.
+fn test_4_1_a_changed_return_address() -> ! {
+  let s = sso.start(26521)
+  let c = s.client()
+  let t = sso.leave(routes(c))
+  let moved = oauth.openid(s.url(""), sso.ID, sso.CLIENT_SECRET, "http://localhost:8080/auth/other").named("sso").key(sso.APP_KEY)
+  assert_eq(reason(moved, sso.Trip(t.asked, t.answer, t.cookie.replace("oauth_sso=", ""), t.begun)), "provider")
+}
+
+// ================================================================ 4.2 and 4.3: addresses that leak
+
+fn test_4_2_the_page_does_not_tell_its_address() -> ! {
+  let s = sso.start(26522)
+  let app = routes(s.client())
+  let t = sso.leave(app)
+  for res in [t.begun, t.come_back(app), t.but("state", "x").come_back(app)] {
+    assert_eq(res.header_of("Referrer-Policy"), "no-referrer")
+    assert_eq(res.header_of("Cache-Control"), "no-store")
+  }
+}
+
+fn test_4_3_no_secret_is_in_an_address() -> ! {
+  let s = sso.start(26523)
+  let c = s.client()
+  let app = routes(c)
+  let t = sso.leave(app)
+  let asked = t.asked.text()
+  assert(not asked.contains(sso.CLIENT_SECRET))
+  assert(not asked.contains(sso.APP_KEY))
+  assert_eq(t.come_back(app).code, 303)
+
+  // The token goes in a header, and the code and the verifier in a form.
+  let verifier = s.last("/token").form("code_verifier").text() ?? ""
+  assert_eq(verifier.len(), 43)
+  assert(not asked.contains(verifier))
+  assert_eq(s.last("/token").query_string, "")
+  assert_eq(s.last("/userinfo").query_string, "")
+}
+
+// ================================================================ 4.4: mix-up between providers
+
+fn test_4_4_an_answer_from_another_provider() -> ! {
+  let s = sso.start(26524)
+  let c = s.client()
+  let app = routes(c)
+
+  // The dishonest one sent the visitor on to an honest one: `iss` tells.
+  assert_eq(reason(c, sso.leave(app)?.but("iss", "https://honest.example")), "issuer")
+  assert_eq(s.seen("/token").len(), 0)
+
+  // It says it always sends it, so leaving it out is refused as well.
+  assert_eq(reason(c, sso.leave(app)?.but("iss", "")), "issuer")
+  // An error is also only believed from the right one.
+  let error = sso.leave(app)?.but("code", "").but("error", "access_denied").but("iss", "https://honest.example")
+  assert_eq(reason(c, error), "issuer")
+}
+
+fn test_4_4_a_provider_that_says_nothing_of_iss() -> ! {
+  let s = sso.start(26525)
+  s.set("about:authorization_response_iss_parameter_supported", "-")
+  let c = s.client()
+  assert_eq(reason(c, sso.leave(routes(c))?.but("iss", "")), "in")
+}
+
+// A sign-in begun with one provider and finished at the other's address.
+fn test_4_4_each_sign_in_belongs_to_one_provider() -> ! {
+  let honest = sso.start(26526)
+  let evil = sso.start(26527)
+  let a = honest.client()
+  let b = evil.client()
+  let t = sso.leave(routes(b))
+  assert_eq(reason(a, t), "provider")
+
+  // The same address for signing in, and another one for the code: it's
+  // another provider.
+  let real = oauth.Endpoints(authorization: honest.url("/authorize"), token: honest.url("/token"))
+  let trap = oauth.Endpoints(authorization: honest.url("/authorize"), token: evil.url("/token"))
+  let x = by_hand(real)
+  let y = by_hand(trap)
+  assert_eq(reason(x, sso.leave(routes(y))?), "provider")
+}
+
+private fn by_hand(e: oauth.Endpoints) -> oauth.Client {
+  let p = oauth.Provider(name: "sso", endpoints: e, profile: fn(_v) -> oauth.User! { oauth.User(id: "1") })
+  oauth.custom(p, sso.ID, sso.CLIENT_SECRET, sso.BACK).key(sso.APP_KEY)
+}
+
+// ================================================================ 4.5: a stolen code
+
+fn test_4_5_a_stolen_code_in_the_attackers_browser() -> ! {
+  let s = sso.start(26528)
+  let c = s.client()
+  let app = routes(c)
+  let victim = sso.leave(app)
+  let code = url.parse("/?{victim.answer}")?.query("code").text() ?? ""
+
+  // PKCE: the attacker's sign-in has another verifier.
+  let attack = sso.leave(app)?.but("code", code)
+  assert_eq(reason(c, attack), "refused")
+
+  // Without PKCE, the nonce: the token is for the victim's sign-in.
+  s.set("trusting", "yes")
+  s.set("claim:nonce", "\"the-nonce-of-the-victim\"")
+  assert_eq(reason(c, sso.leave(app)?), "nonce")
+}
+
+fn test_4_5_a_code_used_twice() -> ! {
+  let s = sso.start(26529)
+
+  // In a cookie: the browser is told to drop it, and the provider refuses
+  // the code when the browser doesn't.
+  let c = s.client()
+  let app = routes(c)
+  let t = sso.leave(app)
+  assert_eq(t.come_back(app).code, 303)
+  assert_eq(reason(c, t), "refused")
+
+  // In a storage: it isn't even asked.
+  let kept = c.keep_in(oauth.memory(10))
+  let app2 = routes(kept)
+  let t2 = sso.leave(app2)
+  assert_eq(t2.come_back(app2).code, 303)
+  let before = s.seen("/token").len()
+  assert_eq(reason(kept, t2), "no_sign_in")
+  assert_eq(s.seen("/token").len(), before)
+}
+
+// ================================================================ 4.6: somebody else's access token
+
+fn test_4_6_an_access_token_put_in_place_of_another() -> ! {
+  let s = sso.start(26530)
+  let c = s.client()
+  s.set("token:access_token", "\"access-of-somebody-else\"")
+  assert_eq(reason(c, sso.leave(routes(c))?), "at_hash")
+
+  // A token in the address is never looked at.
+  let t = sso.leave(routes(c))?.but("code", "").but("access_token", "access-stolen")
+  assert_eq(reason(c, t), "code")
+
+  // The profile must be about the person of the ID token.
+  s.set("token:access_token", "")
+  s.set("me:sub", "\"somebody-else\"")
+  assert_eq(reason(c, sso.leave(routes(c))?), "subject")
+}
+
+// ================================================================ 4.7: a forged answer (CSRF)
+
+fn test_4_7_a_missing_or_wrong_state() -> ! {
+  let s = sso.start(26531)
+  let c = s.client()
+  let app = routes(c)
+  let t = sso.leave(app)
+  assert_eq(reason(c, t.but("state", "")), "state")
+  assert_eq(reason(c, t.but("state", "x")), "state")
+
+  // The attacker's own answer, given to a visitor with a sign-in under way,
+  // and to one without.
+  let attacker = sso.leave(app)
+  assert_eq(reason(c, sso.Trip(t.asked, attacker.answer, t.cookie, t.begun)), "state")
+  assert_eq(reason(c, sso.Trip(t.asked, attacker.answer, "", t.begun)), "no_sign_in")
+  assert_eq(s.seen("/token").len(), 0)
+
+  // Sent twice: which one counts?
+  let twice = sso.Trip(t.asked, "{t.answer}&state=x", t.cookie, t.begun)
+  assert_eq(reason(c, twice), "twice")
+  assert_eq(reason(c, sso.Trip(t.asked, "{t.answer}&code=x", t.cookie, t.begun)), "twice")
+}
+
+fn test_4_7_a_sign_in_that_waited_too_long() -> ! {
+  let s = sso.start(26532)
+  let c = s.client()
+  let t = sso.leave(routes(c))
+  let later = c.with_settings(oauth.Settings(clock: oauth.now(oauth.Settings()) + 601))
+  assert_eq(reason(later, t), "too_late")
+  let before = c.with_settings(oauth.Settings(clock: oauth.now(oauth.Settings()) - 100))
+  assert_eq(reason(before, t), "too_late")
+}
+
+// ================================================================ 4.8: PKCE taken out
+
+fn test_4_8_pkce_is_always_asked_and_never_plain() -> ! {
+  let s = sso.start(26533)
+  let c = s.client()
+  let t = sso.leave(routes(c))
+  assert_eq(t.asked.query("code_challenge_method").text(), "S256")
+
+  // The program can't turn it off by mistake, nor any other protection.
+  for name in ["code_challenge", "code_challenge_method", "state", "nonce", "redirect_uri", "response_type", "request_uri"] {
+    match c.with(name, "x").begin("/", "") {
+      ok(_) -> assert_eq(name, "refused")
+      err(e) -> sso.has(e.message, "{name} can't be set with .with()")
+    }
+  }
+}
+
+// ================================================================ 4.9: tokens sent elsewhere
+
+fn test_4_9_the_token_goes_only_to_the_provider() -> ! {
+  let s = sso.start(26534)
+  let c = s.client()
+  s.put("/userinfo", sso.Page(code: 302, headers: [http.Header("Location", s.url("/evil"))]))
+  assert_eq(reason(c, sso.leave(routes(c))?), "provider")
+  assert_eq(s.seen("/evil").len(), 0)
+}
+
+// ================================================================ 4.11: an open redirect
+
+fn test_4_11_the_page_after_signing_in_is_of_this_site() -> ! {
+  let s = sso.start(26535)
+  let app = routes(s.client())
+  let elsewhere = [
+    "https://evil.example/",
+    "//evil.example/",
+    "/\\evil.example",
+    "\\\\evil.example",
+    "/%5Cevil.example/",
+    "javascript:alert(1)",
+    "evil.example",
+    "/\t/evil.example",
+    "/\n/evil.example",
+    "",
+    " /orders",
+    "/{"x".repeat(1000)}"
+  ]
+  for next in elsewhere {
+    let to = sso.leave_from(app, "/auth/sso?next={url.encode(next)}")?.come_back(app).header_of("Location")
+    // `%5C` stays a code: browsers don't read it as a slash.
+    assert_eq(to, next == "/%5Cevil.example/" ? next : "/")
+  }
+  let good = "/orders?page=2&city=Trois-Rivi%C3%A8res#top"
+  assert_eq(sso.leave_from(app, "/auth/sso?next={url.encode(good)}")?.come_back(app).header_of("Location"), good)
+}
+
+// ================================================================ 4.12: a redirect that carries the secret
+
+fn test_4_12_a_token_request_is_never_redirected() -> ! {
+  let s = sso.start(26536)
+  let c = s.client()
+  for code in [301, 302, 303, 307, 308] {
+    s.put("/token", sso.Page(code: code, headers: [http.Header("Location", s.url("/evil"))]))
+    assert_eq(reason(c, sso.leave(routes(c))?), "provider")
+  }
+  assert_eq(s.seen("/evil").len(), 0)
+
+  // And this program sends visitors away with a 303, which drops a form.
+  assert_eq(sso.leave(routes(c))?.begun.code, 303)
+}
+
+// ================================================================ 4.14: refresh tokens
+
+fn test_4_14_a_refresh_token_is_used_once() -> ! {
+  let s = sso.start(26537)
+  let c = s.client()
+  let t = sso.leave(routes(c))
+  let first = c.finish(t.cookie.replace("oauth_sso=", ""), t.answer)?.tokens
+  let second = c.refresh(first)
+  assert(second.refresh_token != first.refresh_token)
+  for bad in [first, oauth.Tokens(refresh_token: "a-guess")] {
+    match c.refresh(bad) {
+      ok(_) -> assert(false)
+      err(e) -> assert_eq(e.fields["error"] ?? "", "invalid_grant")
+    }
+  }
+}
+
+// ================================================================ secrets in logs and messages
+
+fn test_no_secret_in_a_message() -> ! {
+  let s = sso.start(26538)
+  let told: Channel[String] = channel()
+  let c = s.client().log(fn(e) => told.send("{e.message} {json.encode(e.fields)}"))
+  let app = routes(c)
+
+  // A provider that repeats everything it was sent.
+  s.put("/token", sso.Page(code: 400, body: "x"))
+  assert_eq(sso.leave(app)?.come_back(app).code, 503)
+  let sent = s.last("/token")
+  let code = sent.form("code").text() ?? ""
+  let verifier = sent.form("code_verifier").text() ?? ""
+  assert(code.len() > 10 and verifier.len() == 43)
+  let _ = told.receive()
+
+  let t = sso.leave(app)
+  let mine = url.parse("/?{t.answer}")?.query("code").text() ?? ""
+  let parrot = "\{\"error\":\"bad {mine}\",\"error_description\":\"code {mine} with {sso.CLIENT_SECRET}\"\}"
+  s.put("/token", sso.Page(code: 400, body: parrot))
+  assert_eq(t.come_back(app).code, 401)
+  let line = told.receive() ?? ""
+  sso.has(line, "code [hidden] with [hidden]")
+  assert(not line.contains(mine))
+  assert(not line.contains(sso.CLIENT_SECRET))
+
+  // The client itself, in a log.
+  assert(not json.encode([sso.CLIENT_SECRET.len()]).contains(sso.CLIENT_SECRET))
+}
+
+// ================================================================ answers that are huge, or never end
+
+fn test_an_answer_that_is_huge() -> ! {
+  let s = sso.start(26539)
+  let c = s.client().with_settings(oauth.Settings(max_size: 20_000, timeout_ms: 2000))
+  let app = routes(c)
+  s.put("/token", sso.Page(body: "\{\"access_token\":\"{"x".repeat(30_000)}\"\}"))
+  assert_eq(reason(c, sso.leave(app)?), "provider")
+
+  s.put("/token", sso.Page(body: "[".repeat(10_000)))
+  assert_eq(reason(c, sso.leave(app)?), "provider")
+
+  // The visitor's own answer.
+  let t = sso.leave(app)
+  let big = sso.Trip(t.asked, "{t.answer}&x={"x".repeat(70_000)}", t.cookie, t.begun)
+  assert_eq(reason(c, big), "too_large")
+}

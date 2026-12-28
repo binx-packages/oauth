@@ -1,0 +1,198 @@
+/*
+  A token kept fresh: renewed once, however many ask at the same moment.
+*/
+
+import http
+import oauth
+import sso
+import time
+
+private fn now() -> Int {
+  time.now().unix()
+}
+
+private fn no_save(_t: oauth.Tokens) -> ! {}
+
+// Counts what it's told: how often a function ran.
+private fn count(box: Channel[Int]) -> Int {
+  var n = 0
+  while true {
+    match box.receive_within(0) {
+      Message(_) -> n += 1
+      _ -> return n
+    }
+  }
+}
+
+private fn ask(f: oauth.Fresh, out: Channel[String]) {
+  out.send(f.token() catch e { e.message })
+}
+
+private fn ask_many(f: oauth.Fresh, n: Int) -> List[String] {
+  let out: Channel[String] = channel()
+  for _i in 0..n {
+    spawn ask(f, out)
+  }
+  var all: List[String] = []
+  for _i in 0..n {
+    let one = out.receive() ?? ""
+    if not all.contains(one) {
+      all.push(one)
+    }
+  }
+  all
+}
+
+fn test_two_hundred_processes_and_one_renewal() -> ! {
+  let s = sso.start(26580)
+  let c = s.client()
+  let t = sso.leave(http.routes().get("/auth/sso", c.redirect))
+  var old = c.finish(t.cookie.replace("oauth_sso=", ""), t.answer)?.tokens
+  old.expires_at = now() - 1
+
+  let saved: Channel[oauth.Tokens] = channel()
+  let f = c.fresh(old, fn(new) => saved.send(new))
+  let before = s.seen("/token").len()
+  let all = ask_many(f, 200)
+  assert_eq(all.len(), 1)
+  assert(all[0] != old.access_token)
+  assert_eq(s.seen("/token").len(), before + 1)
+
+  // Saved before anybody got it, with the new refresh token.
+  let kept = saved.receive() ?? oauth.Tokens()
+  assert_eq(kept.access_token, all[0])
+  assert(kept.refresh_token != old.refresh_token)
+
+  // Good for an hour: nobody asks again.
+  assert_eq(f.token()?, all[0])
+  assert_eq(s.seen("/token").len(), before + 1)
+
+  // Until an API says no. Twenty that got the same no renew it once.
+  let next = f.instead_of(all[0])
+  assert(next != all[0])
+  assert_eq(f.instead_of(all[0])?, next)
+  assert_eq(s.seen("/token").len(), before + 2)
+
+  // A request that carries it.
+  assert_eq(f.http()?.get(s.url("/userinfo"))?.code, 200)
+  f.close()
+  time.sleep(20)
+}
+
+fn test_the_programs_own_token() -> ! {
+  let s = sso.start(26581)
+  let f = s.client().scopes(["orders"]).own_fresh()
+  assert_eq(s.seen("/token").len(), 0)
+  let first = f.token()
+  assert_eq(f.token()?, first)
+  assert_eq(s.last("/token").form("grant_type").text(), "client_credentials")
+  assert_eq(s.seen("/token").len(), 1)
+}
+
+fn test_renewed_before_its_end() -> ! {
+  let made: Channel[Int] = channel()
+  let renew = fn(_old: oauth.Tokens) -> oauth.Tokens! {
+    made.send(1)
+    oauth.Tokens(access_token: "new", expires_at: now() + 3600)
+  }
+  // Half a minute left, and a minute is asked for: at most the last quarter
+  // is given up, so it's still used.
+  let f = oauth.fresh_with(oauth.Tokens(access_token: "old", expires_at: now() + 30), renew, no_save, oauth.Settings())
+  assert_eq(f.token()?, "old")
+  assert_eq(count(made), 0)
+
+  // Three seconds: the last one isn't used.
+  let g = oauth.fresh_with(oauth.Tokens(access_token: "old", expires_at: now() + 2), renew, no_save, oauth.Settings())
+  time.sleep(1700)
+  assert_eq(g.token()?, "new")
+  assert_eq(count(made), 1)
+
+  // One that doesn't say when it ends is used until it's refused.
+  let h = oauth.fresh_with(oauth.Tokens(access_token: "old"), renew, no_save, oauth.Settings())
+  assert_eq(h.token()?, "old")
+  assert(not oauth.Tokens(access_token: "old").expired())
+}
+
+fn test_a_renewal_that_fails() -> ! {
+  let made: Channel[Int] = channel()
+  let renew = fn(_old: oauth.Tokens) -> oauth.Tokens! {
+    made.send(1)
+    Unavailable("the provider is down")
+  }
+  let dead = oauth.Tokens(access_token: "old", expires_at: now() - 1)
+  let f = oauth.fresh_with(dead, renew, no_save, oauth.Settings())
+  assert_eq(ask_many(f, 20), ["the provider is down"])
+  // It isn't asked again at once.
+  assert_eq(f.token() catch e { e.message }, "the provider is down")
+  assert_eq(count(made), 1)
+
+  let eager = oauth.fresh_with(dead, renew, no_save, oauth.Settings(retry_seconds: 0))
+  assert_eq(eager.token() catch e { e.message }, "the provider is down")
+  time.sleep(5)
+  assert_eq(eager.token() catch e { e.message }, "the provider is down")
+  assert_eq(count(made), 2)
+
+  // While the old one still has some life, it's used. Ends are in whole
+  // seconds, so the test begins with one.
+  while time.now().ns % 1_000_000_000 > 100_000_000 {
+    time.sleep(20)
+  }
+  let f2 = oauth.fresh_with(oauth.Tokens(access_token: "old", expires_at: now() + 4), renew, no_save, oauth.Settings())
+  time.sleep(3100)
+  assert_eq(f2.token()?, "old")
+  assert_eq(count(made), 1)
+}
+
+fn test_a_renewal_that_crashes_or_hangs() {
+  let crash = fn(_old: oauth.Tokens) -> oauth.Tokens! {
+    if now() > 0 {
+      panic("a bug in save")
+    }
+    oauth.Tokens()
+  }
+  let f = oauth.fresh_with(oauth.Tokens(), crash, no_save, oauth.Settings())
+  assert_eq(f.token() catch e { e.message }, "oauth: renewing the token crashed")
+
+  let hang = fn(_old: oauth.Tokens) -> oauth.Tokens! {
+    time.sleep(60_000)
+    oauth.Tokens()
+  }
+  let g = oauth.Fresh(oauth.fresh_with(oauth.Tokens(), hang, no_save, oauth.Settings()).box, 50)
+  assert_eq(g.token() catch e { e.message }, "oauth: the token wasn't renewed in time")
+}
+
+// The database is away when the new tokens come. The provider already took
+// the old refresh token back: renewing again would lose the person's tokens.
+fn test_new_tokens_that_could_not_be_saved() -> ! {
+  let renewed: Channel[Int] = channel()
+  let tried: Channel[Int] = channel()
+  let renew = fn(old: oauth.Tokens) -> oauth.Tokens! {
+    renewed.send(1)
+    oauth.Tokens(access_token: "{old.access_token}+", expires_at: now() + 3600)
+  }
+  let gate: Channel[Int] = channel()
+  let save = fn(_t: oauth.Tokens) -> ! {
+    tried.send(1)
+    match gate.receive_within(0) {
+      Message(_) -> return Unavailable("the database is away")
+      _ -> {}
+    }
+  }
+  gate.send(1)
+  gate.send(1)
+  let f = oauth.fresh_with(oauth.Tokens(access_token: "a"), renew, save, oauth.Settings(retry_seconds: 0))
+  assert_eq(f.instead_of("a") catch e { e.message }, "the database is away")
+  time.sleep(5)
+  assert_eq(f.token() catch e { e.message }, "the database is away")
+  time.sleep(5)
+  assert_eq(f.token()?, "+")
+  assert_eq(count(renewed), 1)
+  assert_eq(count(tried), 3)
+
+  // Not tried again at once.
+  gate.send(1)
+  let slow = oauth.fresh_with(oauth.Tokens(), renew, save, oauth.Settings())
+  assert_eq(slow.token() catch e { e.message }, "the database is away")
+  assert_eq(slow.token() catch e { e.message }, "the database is away")
+  assert_eq(count(renewed), 1)
+}
