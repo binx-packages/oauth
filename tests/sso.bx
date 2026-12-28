@@ -321,7 +321,7 @@ private fn serve(port: Int, box: Channel[Say]) -> ! {
 
 fn start(port: Int) -> Sso! {
   let box: Channel[Say] = channel()
-  let key = jwt.generate("ES256")?.named("one")
+  let key = jwt.generate(jwt.ES256)?.named("one")
   spawn keep(Server("http://127.0.0.1:{port}", key), box)
   spawn serve(port, box)
   let s = Sso(port, key, box)

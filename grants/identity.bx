@@ -31,7 +31,7 @@ fn prove(c: oauth.Client, e: oauth.Endpoints) -> Proof! {
       Proof(headers: {"Authorization": "Basic {pair}"}, secrets: [secret, pair])
     }
     Post -> Proof(fields: [oauth.Field("client_id", c.app.id), oauth.Field("client_secret", secret)], secrets: [secret])
-    SecretJwt -> signed(c, e, jwt.key("HS256", secret)?)
+    SecretJwt -> signed(c, e, jwt.key(jwt.HS256, secret)?)
     KeyJwt -> match c.signer {
       some(k) -> signed(c, e, k)
       none -> Invalid("oauth: KeyJwt needs a key: .sign_with(key)", {"reason": oauth.WrongSetting.text()})

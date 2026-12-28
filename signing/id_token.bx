@@ -20,7 +20,7 @@ type Expected {
 }
 
 fn check(c: oauth.Client, known: metadata.Known, text: String, expected: Expected) -> jwt.Token! {
-  let t = guard(c, known).max_size(c.settings.max_id_token).typ("JWT").typ("").verify(text)
+  let t = guard(c, known).max_size(c.settings.max_id_token).typ(jwt.Jwt).typ(jwt.NoType).verify(text)
   check_issuer(c, known, t)
   check_audience(c, t)
   if t.subject == "" {
@@ -98,13 +98,12 @@ private fn check_access_token(t: jwt.Token, access_token: String) -> ! {
     return
   }
   let b = access_token.to_bytes()
-  let hash = if t.algorithm.ends_with("256") {
-    crypto.sha256(b)
-  } else if t.algorithm.ends_with("384") {
-    crypto.sha384(b)
-  } else {
+  // A token that was checked has one that jwt knows.
+  let hash = match t.algorithm ?? jwt.EdDSA {
+    HS256, RS256, PS256, ES256 -> crypto.sha256(b)
+    HS384, RS384, PS384, ES384 -> crypto.sha384(b)
     // The ones with 512, and Ed25519, which uses SHA-512.
-    crypto.sha512(b)
+    _ -> crypto.sha512(b)
   }
   let right = base64.url_encode(hash.slice(0, hash.len() / 2))
   if not crypto.equal(right.to_bytes(), said.to_bytes()) {

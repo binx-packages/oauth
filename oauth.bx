@@ -604,7 +604,7 @@ type Endpoints {
   logout: String = ""
   registration: String = ""
 
-  algorithms: List[String] = []
+  algorithms: List[jwt.Algorithm] = []
   auth_methods: List[String] = []
 
   // Its answers always say who they're from (RFC 9207).

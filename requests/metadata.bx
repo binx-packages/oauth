@@ -128,16 +128,29 @@ private fn keys_for(e: oauth.Endpoints, before: Known?, s: oauth.Settings) -> jw
   jwks.remote_with(e.keys, fetch) catch _e { return none }
 }
 
+// The algorithms of the provider's page that jwt knows: "none" and new ones
+// are left out.
+private fn known_ones(said: List[String]) -> List[jwt.Algorithm] {
+  var out: List[jwt.Algorithm] = []
+  for text in said {
+    match jwt.Algorithm.from(text) {
+      ok(a) -> out.push(a)
+      err(_) -> {}
+    }
+  }
+  out
+}
+
 // The algorithms the provider signs with, without "none" and the ones with
 // a shared secret. It says nothing: RS256, the one every provider must have.
-private fn public_ones(said: List[String]) -> List[String] {
-  var out: List[String] = []
+private fn public_ones(said: List[jwt.Algorithm]) -> List[jwt.Algorithm] {
+  var out: List[jwt.Algorithm] = []
   for a in said {
     if jwt.PUBLIC_ALGORITHMS.contains(a) {
       out.push(a)
     }
   }
-  out.len() == 0 ? ["RS256"] : out
+  out.len() == 0 ? [jwt.RS256] : out
 }
 
 // ================================================================ fetching
@@ -206,7 +219,7 @@ private fn read(page: jsonvalue.Value) -> oauth.Endpoints {
     pushed: calls.text_of(page, "pushed_authorization_request_endpoint"),
     logout: calls.text_of(page, "end_session_endpoint"),
     registration: calls.text_of(page, "registration_endpoint"),
-    algorithms: texts_of(page, "id_token_signing_alg_values_supported"),
+    algorithms: known_ones(texts_of(page, "id_token_signing_alg_values_supported")),
     auth_methods: texts_of(page, "token_endpoint_auth_methods_supported"),
     says_issuer: is_true(page, "authorization_response_iss_parameter_supported"),
     wants_pushed: is_true(page, "require_pushed_authorization_requests")

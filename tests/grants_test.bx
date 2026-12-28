@@ -74,7 +74,7 @@ fn test_the_provider_chooses() -> ! {
 fn test_a_signed_proof() -> ! {
   let s = sso.start(26562)
   s.set("trusting", "yes")
-  let key = jwt.generate("ES256")?.named("shop-1")
+  let key = jwt.generate(jwt.ES256)?.named("shop-1")
   let c = s.client().sign_with(key)
   sso.has(problem(c.own_tokens()), "got ")
   let sent = s.last("/token")

@@ -38,7 +38,7 @@ type Realm {
 
 fn main() -> ! {
   let folder = os.args().first() ?? "."
-  let key = jwt.generate("ES256")?.named("interop")
+  let key = jwt.generate(jwt.ES256)?.named("interop")
   let audience = Mapper("api", "openid-connect", "oidc-audience-mapper", {"included.client.audience": "stock", "access.token.claim": "true"})
   let programs = [
     Program("shop", "for-tests-only-shop-secret", "client-secret", attributes: {"standard.token.exchange.enabled": "true", "post.logout.redirect.uris": "http://localhost:8080/"}, protocolMappers: [audience]),

@@ -28,7 +28,7 @@ private fn verdict(c: oauth.Client, known: metadata.Known, token: String) -> Str
 fn test_the_same_answers_as_go() -> ! {
   let lines = fs.read("tests/data/id_tokens.txt")?.trim().split("\n")
   http.fake({"sso.shop.example/keys": http.Response(200, "application/json", lines[0], [])})
-  let algorithms = ["RS256", "PS256", "ES256", "ES384", "EdDSA"]
+  let algorithms = [jwt.RS256, jwt.PS256, jwt.ES256, jwt.ES384, jwt.EdDSA]
   let about = oauth.Endpoints(issuer: ISSUER, token: "{ISSUER}/token", keys: "{ISSUER}/keys", algorithms: algorithms)
   let p = oauth.Provider(name: "sso", endpoints: about, openid: true, profile: fn(_v) -> oauth.User! { oauth.User(id: "1") })
   let c = (

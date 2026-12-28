@@ -20,7 +20,7 @@ private fn program(id: String, client_secret: String) -> oauth.Client {
 fn main() -> ! {
   let folder = os.args().first() ?? "."
   let shop = program("shop", "for-tests-only-shop-secret")
-  let key = jwt.key("ES256", fs.read("{folder}/key.pem")?)?.named("interop")
+  let key = jwt.key(jwt.ES256, fs.read("{folder}/key.pem")?)?.named("interop")
 
   let own = shop.scopes([]).own_tokens()
   let _ = shop.auth(oauth.Post).scopes([]).own_tokens()?

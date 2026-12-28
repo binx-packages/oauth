@@ -7,19 +7,19 @@
       "sha256": "b19b9571169137d6d3aaee1817cfb4bc69737077f66f08b11d31973700128f0d"
     },
     "github.com/binx-packages/jwks": {
-      "version": "v0.1.0",
-      "commit": "f5affa55cb5ecdfb67baaa93048624f75ea08012",
-      "sha256": "6245d265c4dc25621faacbf6deb96b1a5807c5206317a62ab7afd3afaedbadd6"
+      "version": "v0.2.0",
+      "commit": "ae9584fff134b70779f3c2927481213131706d79",
+      "sha256": "4e4759810a18de7b81523b2a867d2c62653ac2f2bbb7847ee1c52a4aabe85c20"
     },
     "github.com/binx-packages/jwt": {
-      "version": "v0.1.0",
-      "commit": "14cc73521f61acae5d296341a894c10a07f578a0",
-      "sha256": "8ce8ce6d25e959f0c7f12809b2e40fb29ceda6ca4b3778300a1545406b969a21"
+      "version": "v0.2.0",
+      "commit": "c67e3d348dc74f6f10d84d6785ea57346d073bcf",
+      "sha256": "4768b15000f2904658dc6fac4a056f9bc8ffb4ab0cf0d34c320c4af2bba6c6de"
     },
     "github.com/binx-packages/x509": {
-      "version": "v0.1.0",
-      "commit": "7c71ef32e842a64dd2e9f51f4a370955cc1b3f18",
-      "sha256": "699866ffb27635ffcc5d2f533f849c6cc17306cf9c41fb0dd6dca652375455d4"
+      "version": "v0.2.0",
+      "commit": "5cbc7f871a2f2219facf847797e2b43edcf0a18f",
+      "sha256": "ec3ab89b1c4fdd0e68daa7c7ccf899c71f4cf9717b7ea957aaf98c1c9755c581"
     }
   }
 }

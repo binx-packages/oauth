@@ -65,7 +65,7 @@ fn test_a_logout_token() -> ! {
   sso.has(heard(c, s.signed(good.without("sub").without("sid"))?), "subject: ")
   assert_eq(heard(c, s.signed(good.without("sid"))?), "sso ana-1  n-1")
 
-  let forged = jwt.payload(good.encode().to_bytes()).typ("JWT").sign(jwt.generate("ES256")?.named("one"))
+  let forged = jwt.payload(good.encode().to_bytes()).typ("JWT").sign(jwt.generate(jwt.ES256)?.named("one"))
   sso.has(heard(c, forged), "signature: ")
   sso.has(heard(oauth.github(oauth.App(id: "id", secret: "", back: sso.BACK)), typed), "settings: ")
 }

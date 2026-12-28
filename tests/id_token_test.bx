@@ -107,7 +107,7 @@ fn test_alg_none_and_key_confusion() -> ! {
   }
 
   // Another key with the same name, and a token that was changed.
-  let other = jwt.generate("ES256")?.named("one")
+  let other = jwt.generate(jwt.ES256)?.named("one")
   let forged = jwt.claims_json(good.encode())?.never_expires().sign(other)
   sso.has(sso.why(c.user_of(forged, "")), "signature: ")
   let parts = s.signed(good)?.split(".")
@@ -117,7 +117,7 @@ fn test_alg_none_and_key_confusion() -> ! {
   sso.has(sso.why(c.user_of("x".repeat(70_000), "")), "too_large: ")
 
   // An access token in place of an ID token.
-  let access = jwt.claims_json(good.encode())?.never_expires().typ("at+jwt").sign(s.key)
+  let access = jwt.claims_json(good.encode())?.never_expires().typ(jwt.AccessToken).sign(s.key)
   sso.has(sso.why(c.user_of(access, "")), "type: ")
 }
 
@@ -125,9 +125,9 @@ fn test_at_hash_for_each_algorithm() -> ! {
   let s = sso.start(26543)
   s.set("about:id_token_signing_alg_values_supported", "[\"ES384\",\"EdDSA\"]")
   let access = "access-1"
-  for alg in ["ES384", "EdDSA"] {
+  for alg in [jwt.ES384, jwt.EdDSA] {
     let key = jwt.generate(alg)?.named("other")
-    let hash = alg == "ES384" ? crypto.sha384(access.to_bytes()) : crypto.sha512(access.to_bytes())
+    let hash = alg == jwt.ES384 ? crypto.sha384(access.to_bytes()) : crypto.sha512(access.to_bytes())
     s.put("/keys", sso.Page(body: jwt.keys([key])?.jwks()?))
     let c = s.client()
     for right in [true, false] {

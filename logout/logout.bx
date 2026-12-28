@@ -5,8 +5,9 @@
 */
 
 import http
-import requests.{addresses, calls, metadata}
+import jwt
 import oauth
+import requests.{addresses, calls, metadata}
 import signing.{id_token, start}
 import url
 
@@ -34,7 +35,7 @@ fn check(c: oauth.Client, text: String) -> oauth.LoggedOut! {
   }
   let known = metadata.find(c.box, c.settings)
   let guard = id_token.guard(c, known).max_size(c.settings.max_id_token).max_age(c.settings.logout_seconds)
-  let t = guard.typ("logout+jwt").typ("JWT").typ("").verify(text)
+  let t = guard.typ(jwt.LogoutToken).typ(jwt.Jwt).typ(jwt.NoType).verify(text)
   id_token.check_issuer(c, known, t)
   id_token.check_audience(c, t)
 

@@ -25,7 +25,7 @@ type Stage {
 // `make` makes the client once the fake is there: the process that asks for
 // the provider's page is started then.
 private fn stage(page: String, make: fn() -> oauth.Client) -> Stage! {
-  let key = jwt.generate("RS256")?.named("k1")
+  let key = jwt.generate(jwt.RS256)?.named("k1")
   let about = jsonvalue.parse(page)
   let keys = (about.get("jwks_uri") ?? about).as_string() ?? ""
   let asked = (about.get("issuer") ?? about).as_string() ?? ""
@@ -155,7 +155,7 @@ fn test_the_address_microsoft_gives_is_only_claimed() -> ! {
 // ================================================================ Apple
 
 fn test_apple() -> ! {
-  let key = jwt.generate("ES256")
+  let key = jwt.generate(jwt.ES256)
   let mine = oauth.AppleApp(id: "example.shop.web", team: "TEAM123456", key_id: "KEY1234567", pem: key.private_pem()?, back: CALLBACK)
   let s = stage(page_of("apple")?, fn() => oauth.apple(mine))
   let claims = person("https://appleid.apple.com", "example.shop.web").string("email", "ana@example.com").string("email_verified", "true").done()
@@ -203,7 +203,7 @@ fn test_an_answer_that_is_a_form() -> ! {
 let GITHUB_USER = "\{\"login\":\"ana\",\"id\":583231,\"avatar_url\":\"https://avatars.example/u/1\",\"name\":\"Ana Tremblay\",\"email\":\"public@example.com\"\}"
 
 private fn plain(c: oauth.Client) -> Stage! {
-  Stage(jwt.generate("ES256")?, c.key(sso.APP_KEY))
+  Stage(jwt.generate(jwt.ES256)?, c.key(sso.APP_KEY))
 }
 
 fn test_github() -> ! {

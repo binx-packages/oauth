@@ -264,13 +264,13 @@ type Refused {
 
 // The words of the jwt package come through as they are.
 fn test_every_reason_of_jwt_is_known() -> ! {
-  let key = jwt.key("HS256", sso.CLIENT_SECRET)
+  let key = jwt.key(jwt.HS256, sso.CLIENT_SECRET)
   let guard = jwt.guard(key).issuer("sso")
   let t = jwt.claims({"a": 1}).expires_in(60)
   let bad = [
     Refused("x", oauth.Malformed),
     Refused(t.sign(key)?, oauth.WrongIssuer),
-    Refused(t.issuer("sso").sign(jwt.key("HS256", "for-tests-only-another-secret-01")?)?, oauth.WrongSignature),
+    Refused(t.issuer("sso").sign(jwt.key(jwt.HS256, "for-tests-only-another-secret-01")?)?, oauth.WrongSignature),
     Refused(jwt.claims({"a": 1}).issuer("sso").never_expires().sign(key)?, oauth.NoExpiry),
     Refused(jwt.claims({"exp": 1000}).issuer("sso").sign(key)?, oauth.Expired)
   ]
