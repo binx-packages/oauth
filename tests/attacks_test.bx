@@ -258,6 +258,10 @@ fn test_4_11_the_page_after_signing_in_is_of_this_site() -> ! {
   let elsewhere = [
     "https://evil.example/",
     "//evil.example/",
+    "/..//evil.example",
+    "/.//evil.example",
+    "/orders//evil.example?page=2",
+    "/%2e%2e//evil.example",
     "/\\evil.example",
     "\\\\evil.example",
     "/%5Cevil.example/",
@@ -274,8 +278,9 @@ fn test_4_11_the_page_after_signing_in_is_of_this_site() -> ! {
     // `%5C` stays a code: browsers don't read it as a slash.
     assert_eq(to, next == "/%5Cevil.example/" ? next : "/")
   }
-  let good = "/orders?page=2&city=Trois-Rivi%C3%A8res#top"
-  assert_eq(sso.leave_from(app, "/auth/sso?next={url.encode(good)}")?.come_back(app).header_of("Location"), good)
+  for good in ["/orders?page=2&city=Trois-Rivi%C3%A8res#top", "/orders?from=https://shop.example//x", "/orders#a//b"] {
+    assert_eq(sso.leave_from(app, "/auth/sso?next={url.encode(good)}")?.come_back(app).header_of("Location"), good)
+  }
 }
 
 // ================================================================ 4.12: a redirect that carries the secret

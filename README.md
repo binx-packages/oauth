@@ -4,7 +4,11 @@ Signing in with Google, GitHub or a company's account, and calling APIs with the
 
 ```sh
 binx add github.com/binx-packages/oauth
+binx allow oauth
+binx allow jwks
 ```
+
+`binx allow` lets a package use the network: this one to talk to the provider, and `jwks`, which it uses, to fetch the provider's public keys.
 
 ```binx
 import env

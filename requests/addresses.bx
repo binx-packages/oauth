@@ -59,7 +59,13 @@ fn host_of(address: String) -> String {
   page can't end on somebody else's site.
 */
 fn local_page(text: String, longest: Int) -> String {
-  if text.len() > longest or not text.starts_with("/") or text.starts_with("//") {
+  if text.len() > longest or not text.starts_with("/") {
+    return "/"
+  }
+  // `//` later in the path too: a browser stays here for /..//evil.example,
+  // but a server that cleans the address would send it on to //evil.example.
+  let path = text.split("?")[0].split("#")[0]
+  if path.contains("//") {
     return "/"
   }
   for i in 0..text.len() {
