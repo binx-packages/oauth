@@ -1,6 +1,6 @@
 # oauth
 
-Signing in with Google, GitHub or a company's account, and calling APIs with the tokens they give, for [BinX](https://github.com/binx-lang/compiler). It's the client side of OAuth 2.0 and 2.1, and of OpenID Connect. If you know Laravel Socialite, you know this package: two routes and a few lines.
+Signing in with Google, GitHub or a company's account, and calling APIs with the tokens they give, for [BinX](https://github.com/binx-lang/compiler). It's the client side of OAuth 2.0 and 2.1, and of OpenID Connect. It takes two routes and a few lines.
 
 ```sh
 binx add github.com/binx-packages/oauth
